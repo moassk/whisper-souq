@@ -1,3 +1,4 @@
+import "dotenv/config";
 import http from "http";
 import express from "express";
 import cors from "cors";
@@ -8,13 +9,52 @@ import { getRoomIdByCode } from "./rooms/roomCodeRegistry";
 import { sanitizeRoomCode } from "../../shared/src";
 
 const PORT = Number(process.env.PORT) || 2567;
+const HOST = "0.0.0.0";
+
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+const rawClientOrigins = (process.env.CLIENT_ORIGIN || "").trim();
+const configuredOrigins = rawClientOrigins
+  ? rawClientOrigins
+      .split(",")
+      .map(normalizeOrigin)
+      .filter(Boolean)
+  : [];
+
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
 const app = express();
 
-app.use(cors());
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      if (LOCALHOST_ORIGIN_RE.test(origin)) {
+        callback(null, true);
+        return;
+      }
+      if (configuredOrigins.length === 0 || configuredOrigins.includes("*")) {
+        callback(null, true);
+        return;
+      }
+      const clean = normalizeOrigin(origin);
+      if (configuredOrigins.includes(clean)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error("CORS_NOT_ALLOWED"));
+    },
+  })
+);
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, game: "whisper-souq", timestamp: Date.now() });
+  res.status(200).json({ status: "ok", ok: true, game: "whisper-souq", timestamp: Date.now() });
 });
 
 app.get("/api/room/:code", (req, res) => {
@@ -36,6 +76,6 @@ const gameServer = new Server({
 
 gameServer.define("souq_room", SouqRoom);
 
-httpServer.listen(PORT, () => {
-  console.log(`Whisper Souq server running on http://localhost:${PORT}`);
+httpServer.listen(PORT, HOST, () => {
+  console.log(`Whisper Souq server listening on http://${HOST}:${PORT}`);
 });

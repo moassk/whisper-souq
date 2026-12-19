@@ -248,15 +248,22 @@ export class NetworkClient {
   constructor(serverUrl?: string) {
     const httpProtocol = window.location.protocol === "https:" ? "https" : "http";
     const wsProtocol = window.location.protocol === "https:" ? "wss" : "ws";
-    const envUrl = (serverUrl || (import.meta.env.VITE_SERVER_URL as string | undefined) || "").trim();
+    const rawEnvUrl = (serverUrl || import.meta.env.VITE_SERVER_URL || "").trim().replace(/\/+$/, "");
 
     let wsUrl: string;
-    if (envUrl) {
-      wsUrl = envUrl;
-      this.httpUrl = envUrl
+    if (rawEnvUrl) {
+      if (/^https:\/\//i.test(rawEnvUrl)) {
+        wsUrl = rawEnvUrl.replace(/^https:\/\//i, "wss://");
+      } else if (/^http:\/\//i.test(rawEnvUrl)) {
+        wsUrl = rawEnvUrl.replace(/^http:\/\//i, "ws://");
+      } else if (/^wss?:\/\//i.test(rawEnvUrl)) {
+        wsUrl = rawEnvUrl;
+      } else {
+        wsUrl = `${wsProtocol}://${rawEnvUrl}`;
+      }
+      this.httpUrl = wsUrl
         .replace(/^wss:\/\//i, "https://")
-        .replace(/^ws:\/\//i, "http://")
-        .replace(/\/$/, "");
+        .replace(/^ws:\/\//i, "http://");
     } else {
       wsUrl = `${wsProtocol}://${window.location.hostname}:2567`;
       this.httpUrl = `${httpProtocol}://${window.location.hostname}:2567`;

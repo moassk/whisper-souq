@@ -1,0 +1,16 @@
+{
+  "name": "whisper-souq",
+  "version": "0.1.0",
+  "private": true,
+  "description": "سوق الهمس (Whisper Souq) - 3D Multiplayer Social-Bluffing Game",
+  "scripts": {
+    "setup": "npm install && npm install --prefix shared && npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently -n SERVER,CLIENT -c yellow,cyan \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "build": "npm run build --prefix server && npm run build --prefix client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

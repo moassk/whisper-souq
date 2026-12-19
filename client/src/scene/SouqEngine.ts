@@ -1,0 +1,642 @@
+import * as THREE from "three";
+import { GENERATION_META, GoodGeneration, SOUQ_LAYOUT, ZoneId } from "../../../shared/src";
+import {
+  MerchantAvatarRefs,
+  QualityMode,
+  SouqAnimatedRefs,
+  buildSouqWorld,
+  createMerchantAvatar,
+} from "./SouqWorld";
+import { MovementController } from "./MovementController";
+import { SyncedPlayer } from "../network/NetworkClient";
+
+export interface AuctionSceneState {
+  active: boolean;
+  sellerId: string;
+  generation: GoodGeneration | "";
+  mySessionId: string;
+  players: Array<{ sessionId: string; seatIndex: number }>;
+}
+
+export interface SouqTelemetry {
+  fps: number;
+  x: number;
+  z: number;
+  zone: ZoneId;
+}
+
+export interface SouqEngineOptions {
+  container: HTMLElement;
+  seatIndex: number;
+  playerColor: string;
+  initialQuality: QualityMode;
+  onTelemetry: (data: SouqTelemetry) => void;
+  onLocalMove?: (x: number, z: number, facingYaw: number, speed: number) => void;
+}
+
+interface RemoteAvatarEntry {
+  avatar: MerchantAvatarRefs;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  tyaw: number;
+  speed: number;
+  walkCycle: number;
+}
+
+const FIXED_DT = 1 / 60;
+const MAX_FRAME_DT = 0.066;
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+export class SouqEngine {
+  private container: HTMLElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private animated: SouqAnimatedRefs;
+  private avatar: MerchantAvatarRefs;
+  private remoteAvatars = new Map<string, RemoteAvatarEntry>();
+  private movement: MovementController;
+  private onTelemetry: (data: SouqTelemetry) => void;
+  private onLocalMove?: (x: number, z: number, facingYaw: number, speed: number) => void;
+  private quality: QualityMode;
+  private readonly fog = new THREE.FogExp2("#1B1B3A", 0.016);
+
+  private cameraYaw: number;
+  private cameraPitch = 0.56;
+  private cameraDistance = 10.5;
+  private targetCameraDistance = 10.5;
+  private isDragging = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+
+  // متغيرات معاد إعادة استخدامها لمنع تقطيع جامِع القمامة (GC)
+  private readonly desiredCamPos = new THREE.Vector3();
+  private readonly lookTarget = new THREE.Vector3();
+  private readonly currentCamLook = new THREE.Vector3();
+  private auctionState: AuctionSceneState | null = null;
+  private auctionSeatMap = new Map<string, number>();
+  private auctionCamBlend = 0;
+  private localVisualX = 0;
+  private localVisualY = 0;
+  private localVisualZ = 0;
+  private localVisualYaw = 0;
+  private localVisualInited = false;
+  private readonly auctionCamPos = new THREE.Vector3(0, 5.8, 8.8);
+  private readonly auctionCamLook = new THREE.Vector3(0, 0.18, 0.72);
+
+  private rafId: number | null = null;
+  private lastFrameTime = 0;
+  private accumulator = 0;
+  private elapsed = 0;
+  private walkCycle = 0;
+  private fpsFrames = 0;
+  private fpsTimer = 0;
+  private currentFps = 60;
+  private disposed = false;
+
+  private readonly handleResizeBound: () => void;
+  private readonly handlePointerDownBound: (e: PointerEvent) => void;
+  private readonly handlePointerMoveBound: (e: PointerEvent) => void;
+  private readonly handlePointerUpBound: () => void;
+  private readonly handleWheelBound: (e: WheelEvent) => void;
+  private readonly handleContextMenuBound: (e: MouseEvent) => void;
+  private readonly handleVisibilityBound: () => void;
+
+  constructor(options: SouqEngineOptions) {
+    this.container = options.container;
+    this.onTelemetry = options.onTelemetry;
+    this.onLocalMove = options.onLocalMove;
+    this.quality = options.initialQuality;
+
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: "high-performance",
+      stencil: false,
+    });
+    this.renderer.setSize(width, height, false);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.BasicShadowMap;
+    // الظلال ثابتة لأن السوق ثابت، فنحسبها مرة واحدة فقط بدون إعادة رسم كل إطار
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.domElement.className = "souq-canvas";
+    this.container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(54, width / height, 0.3, 110);
+
+    this.animated = buildSouqWorld(this.scene);
+
+    const spawn = SOUQ_LAYOUT.spawnPoints[options.seatIndex % SOUQ_LAYOUT.spawnPoints.length];
+    this.cameraYaw = spawn.yaw;
+
+    this.avatar = createMerchantAvatar(options.playerColor);
+    this.avatar.root.position.set(spawn.x, 0, spawn.z);
+    this.avatar.root.rotation.y = spawn.yaw + Math.PI;
+    this.scene.add(this.avatar.root);
+
+    this.movement = new MovementController(spawn.x, spawn.z, spawn.yaw);
+    this.applyQuality(this.quality);
+    this.snapCameraToPlayer();
+
+    this.handleResizeBound = () => this.onResize();
+    this.handlePointerDownBound = (e: PointerEvent) => this.onPointerDown(e);
+    this.handlePointerMoveBound = (e: PointerEvent) => this.onPointerMove(e);
+    this.handlePointerUpBound = () => {
+      this.isDragging = false;
+    };
+    this.handleWheelBound = (e: WheelEvent) => this.onWheel(e);
+    this.handleContextMenuBound = (e: MouseEvent) => e.preventDefault();
+    this.handleVisibilityBound = () => {
+      this.lastFrameTime = performance.now();
+      this.accumulator = 0;
+    };
+
+    window.addEventListener("resize", this.handleResizeBound);
+    document.addEventListener("visibilitychange", this.handleVisibilityBound);
+    this.renderer.domElement.addEventListener("pointerdown", this.handlePointerDownBound);
+    window.addEventListener("pointermove", this.handlePointerMoveBound);
+    window.addEventListener("pointerup", this.handlePointerUpBound);
+    window.addEventListener("pointercancel", this.handlePointerUpBound);
+    this.renderer.domElement.addEventListener("wheel", this.handleWheelBound, { passive: false });
+    this.renderer.domElement.addEventListener("contextmenu", this.handleContextMenuBound);
+
+    this.lastFrameTime = performance.now();
+    this.loop(this.lastFrameTime);
+  }
+
+  public setQuality(mode: QualityMode): void {
+    if (this.quality === mode) return;
+    this.quality = mode;
+    this.applyQuality(mode);
+  }
+
+  public setAuctionMode(state: AuctionSceneState | null): void {
+    if (this.disposed) return;
+    this.auctionState = state && state.active ? state : null;
+    this.auctionSeatMap.clear();
+    if (this.auctionState) {
+      const sorted = [...this.auctionState.players].sort((a, b) => a.seatIndex - b.seatIndex);
+      let seatSlot = 0;
+      for (const p of sorted) {
+        if (p.sessionId === this.auctionState.sellerId) continue;
+        this.auctionSeatMap.set(p.sessionId, seatSlot % this.animated.auctionSeatPositions.length);
+        seatSlot++;
+      }
+      this.animated.auctionItemGroup.visible = true;
+      const genColor =
+        (this.auctionState.generation && GENERATION_META[this.auctionState.generation]?.color) ||
+        "#E9C46A";
+      this.animated.auctionHaloMat.color.set(genColor);
+    } else {
+      this.animated.auctionItemGroup.visible = false;
+    }
+  }
+
+  public syncRemotePlayers(players: SyncedPlayer[], mySessionId: string): void {
+    if (this.disposed) return;
+    const activeIds = new Set<string>();
+
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (p.sessionId === mySessionId) continue;
+      activeIds.add(p.sessionId);
+
+      const existing = this.remoteAvatars.get(p.sessionId);
+      if (!existing || existing.color !== p.color) {
+        if (existing) {
+          existing.avatar.dispose();
+          this.scene.remove(existing.avatar.root);
+        }
+        const avatar = createMerchantAvatar(p.color, p.name);
+        avatar.root.position.set(p.x, p.y, p.z);
+        avatar.root.rotation.y = p.facingYaw;
+        this.scene.add(avatar.root);
+
+        this.remoteAvatars.set(p.sessionId, {
+          avatar,
+          name: p.name,
+          color: p.color,
+          x: p.x,
+          y: p.y,
+          z: p.z,
+          yaw: p.facingYaw,
+          tx: p.x,
+          ty: p.y,
+          tz: p.z,
+          tyaw: p.facingYaw,
+          speed: p.speed,
+          walkCycle: 0,
+        });
+      } else {
+        if (existing.name !== p.name) {
+          existing.name = p.name;
+          existing.avatar.setNameLabel(p.name);
+        }
+        existing.tx = p.x;
+        existing.ty = p.y;
+        existing.tz = p.z;
+        existing.tyaw = p.facingYaw;
+        existing.speed = p.speed;
+      }
+    }
+
+    this.remoteAvatars.forEach((entry, id) => {
+      if (!activeIds.has(id)) {
+        entry.avatar.dispose();
+        this.scene.remove(entry.avatar.root);
+        this.remoteAvatars.delete(id);
+      }
+    });
+  }
+
+  private applyQuality(mode: QualityMode): void {
+    const dpr = window.devicePixelRatio || 1;
+    const resetShadowMap = (size: number) => {
+      const shadow = this.animated.moonLight.shadow;
+      if (shadow.mapSize.x !== size || shadow.mapSize.y !== size) {
+        shadow.map?.dispose();
+        shadow.map = null;
+        shadow.mapSize.set(size, size);
+      }
+    };
+
+    if (mode === "low") {
+      this.renderer.setPixelRatio(0.75);
+      this.renderer.shadowMap.enabled = false;
+      this.animated.moonLight.castShadow = false;
+      this.animated.centerLight.visible = false;
+      for (let i = 0; i < this.animated.halos.length; i++) {
+        this.animated.halos[i].visible = false;
+      }
+      this.scene.fog = null;
+    } else if (mode === "balanced") {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.0));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.BasicShadowMap;
+      this.animated.moonLight.castShadow = true;
+      resetShadowMap(512);
+      this.animated.centerLight.visible = false;
+      for (let i = 0; i < this.animated.halos.length; i++) {
+        this.animated.halos[i].visible = true;
+      }
+      this.scene.fog = this.fog;
+      this.renderer.shadowMap.needsUpdate = true;
+    } else {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.5));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.animated.moonLight.castShadow = true;
+      resetShadowMap(1024);
+      this.animated.centerLight.visible = true;
+      for (let i = 0; i < this.animated.halos.length; i++) {
+        this.animated.halos[i].visible = true;
+      }
+      this.scene.fog = this.fog;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    this.renderer.setSize(width, height, false);
+  }
+
+  private snapCameraToPlayer(): void {
+    const p = this.movement.state;
+    const lookY = p.y + 1.25;
+    const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
+    this.camera.position.set(
+      p.x + Math.sin(this.cameraYaw) * horizDist,
+      lookY + Math.sin(this.cameraPitch) * this.cameraDistance,
+      p.z + Math.cos(this.cameraYaw) * horizDist
+    );
+    this.camera.lookAt(p.x, lookY, p.z);
+    this.currentCamLook.set(p.x, lookY, p.z);
+    this.localVisualX = p.x;
+    this.localVisualY = p.y;
+    this.localVisualZ = p.z;
+    this.localVisualYaw = p.facingYaw;
+    this.localVisualInited = true;
+  }
+
+  private loop(now: number): void {
+    if (this.disposed) return;
+    this.rafId = requestAnimationFrame((t) => this.loop(t));
+
+    const frameDt = Math.min(Math.max(0, (now - this.lastFrameTime) / 1000), MAX_FRAME_DT);
+    this.lastFrameTime = now;
+    this.elapsed += frameDt;
+    this.accumulator += frameDt;
+
+    // خطوة فيزياء ثابتة 60Hz لتحسين نعومة الحركة مهما تغيرت الفريمات
+    let steps = 0;
+    while (this.accumulator >= FIXED_DT && steps < 4) {
+      if (this.movement.isRotateLeftPressed()) {
+        this.cameraYaw += SOUQ_LAYOUT.movement.cameraRotateKeySpeed * FIXED_DT;
+      }
+      if (this.movement.isRotateRightPressed()) {
+        this.cameraYaw -= SOUQ_LAYOUT.movement.cameraRotateKeySpeed * FIXED_DT;
+      }
+      this.movement.update(FIXED_DT, this.cameraYaw);
+      this.accumulator -= FIXED_DT;
+      steps++;
+    }
+
+    const inAuction = Boolean(this.auctionState?.active);
+    const localBlend = 1 - Math.exp(-8 * frameDt);
+    const alpha = Math.min(1, this.accumulator / FIXED_DT);
+
+    // حساب موقع اللاعب المحلي (يتجه تلقائياً لمقعده أو منصة البائع أثناء المزاد)
+    const p = this.movement.state;
+    const renderX = p.prevX + (p.x - p.prevX) * alpha;
+    const renderY = p.prevY + (p.y - p.prevY) * alpha;
+    const renderZ = p.prevZ + (p.z - p.prevZ) * alpha;
+    const renderYaw = lerpAngle(p.prevFacingYaw, p.facingYaw, alpha);
+
+    let localTargetX = renderX;
+    let localTargetY = renderY;
+    let localTargetZ = renderZ;
+    let localTargetYaw = renderYaw;
+    let localSeated = false;
+
+    if (inAuction && this.auctionState) {
+      if (this.auctionState.mySessionId === this.auctionState.sellerId) {
+        const spot = this.animated.auctionSellerSpot;
+        localTargetX = spot.x;
+        localTargetY = spot.y;
+        localTargetZ = spot.z;
+        localTargetYaw = spot.yaw;
+      } else {
+        const seatIdx = this.auctionSeatMap.get(this.auctionState.mySessionId) ?? 0;
+        const seat = this.animated.auctionSeatPositions[seatIdx % this.animated.auctionSeatPositions.length];
+        localTargetX = seat.x;
+        localTargetY = seat.y + 0.08;
+        localTargetZ = seat.z;
+        localTargetYaw = seat.yaw;
+        localSeated = true;
+      }
+    }
+
+    if (!this.localVisualInited) {
+      this.localVisualX = localTargetX;
+      this.localVisualY = localTargetY;
+      this.localVisualZ = localTargetZ;
+      this.localVisualYaw = localTargetYaw;
+      this.localVisualInited = true;
+    } else if (inAuction) {
+      this.localVisualX += (localTargetX - this.localVisualX) * localBlend;
+      this.localVisualY += (localTargetY - this.localVisualY) * localBlend;
+      this.localVisualZ += (localTargetZ - this.localVisualZ) * localBlend;
+      this.localVisualYaw = lerpAngle(this.localVisualYaw, localTargetYaw, localBlend);
+    } else {
+      this.localVisualX += (localTargetX - this.localVisualX) * (1 - Math.exp(-16 * frameDt));
+      this.localVisualY += (localTargetY - this.localVisualY) * (1 - Math.exp(-16 * frameDt));
+      this.localVisualZ += (localTargetZ - this.localVisualZ) * (1 - Math.exp(-16 * frameDt));
+      this.localVisualYaw = lerpAngle(this.localVisualYaw, localTargetYaw, 1 - Math.exp(-18 * frameDt));
+    }
+
+    this.avatar.root.position.set(this.localVisualX, this.localVisualY, this.localVisualZ);
+    this.avatar.root.rotation.y = this.localVisualYaw;
+
+    // إرسال حركة اللاعب المحلي للخادم فقط خارج مرحلة المزاد
+    if (this.onLocalMove && !inAuction) {
+      this.onLocalMove(p.x, p.z, p.facingYaw, p.speed);
+    }
+
+    // حركة مشي لطيفة وتأرجح الأكمام وتنفس هادئ أثناء التوقف أو الجلوس في المزاد
+    if (!inAuction && p.speed > 0.25) {
+      this.walkCycle += frameDt * (p.speed * 1.9);
+      const bob = Math.abs(Math.sin(this.walkCycle)) * 0.12;
+      const tilt = Math.sin(this.walkCycle) * 0.065;
+      const stride = Math.sin(this.walkCycle);
+      this.avatar.body.position.y = bob;
+      this.avatar.body.rotation.z = tilt;
+      this.avatar.leftFoot.position.z = 0.05 + stride * 0.18;
+      this.avatar.rightFoot.position.z = 0.05 - stride * 0.18;
+      this.avatar.leftArm.rotation.x = -stride * 0.52;
+      this.avatar.rightArm.rotation.x = stride * 0.52;
+    } else {
+      const idleBreath = Math.sin(this.elapsed * 2.6) * 0.02;
+      const seatedDrop = localSeated ? -0.14 : 0;
+      const idleBlend = 1 - Math.exp(-10 * frameDt);
+      const targetArmX = localSeated ? -0.35 : inAuction ? -0.25 : 0;
+      const targetFootZ = localSeated ? 0.22 : 0.05;
+      this.avatar.body.position.y += (idleBreath + seatedDrop - this.avatar.body.position.y) * idleBlend;
+      this.avatar.body.rotation.z += (0 - this.avatar.body.rotation.z) * idleBlend;
+      this.avatar.leftFoot.position.z += (targetFootZ - this.avatar.leftFoot.position.z) * idleBlend;
+      this.avatar.rightFoot.position.z += (targetFootZ - this.avatar.rightFoot.position.z) * idleBlend;
+      this.avatar.leftArm.rotation.x += (targetArmX - this.avatar.leftArm.rotation.x) * idleBlend;
+      this.avatar.rightArm.rotation.x += (targetArmX - this.avatar.rightArm.rotation.x) * idleBlend;
+    }
+
+    // استيفاء ناعم لحركة بقية التجار الأونلاين والتاجر التجريبي
+    const remotePosBlend = 1 - Math.exp(-10 * frameDt);
+    const remoteYawBlend = 1 - Math.exp(-12 * frameDt);
+    const remoteIdleBlend = 1 - Math.exp(-10 * frameDt);
+    this.remoteAvatars.forEach((entry, sessionId) => {
+      let rTargetX = entry.tx;
+      let rTargetY = entry.ty;
+      let rTargetZ = entry.tz;
+      let rTargetYaw = entry.tyaw;
+      let rSeated = false;
+
+      if (inAuction && this.auctionState) {
+        if (sessionId === this.auctionState.sellerId) {
+          const spot = this.animated.auctionSellerSpot;
+          rTargetX = spot.x;
+          rTargetY = spot.y;
+          rTargetZ = spot.z;
+          rTargetYaw = spot.yaw;
+        } else {
+          const seatIdx = this.auctionSeatMap.get(sessionId) ?? 0;
+          const seat = this.animated.auctionSeatPositions[seatIdx % this.animated.auctionSeatPositions.length];
+          rTargetX = seat.x;
+          rTargetY = seat.y + 0.08;
+          rTargetZ = seat.z;
+          rTargetYaw = seat.yaw;
+          rSeated = true;
+        }
+      }
+
+      const jumpSq =
+        (rTargetX - entry.x) * (rTargetX - entry.x) + (rTargetZ - entry.z) * (rTargetZ - entry.z);
+      if (jumpSq > 16 && !inAuction) {
+        entry.x = rTargetX;
+        entry.y = rTargetY;
+        entry.z = rTargetZ;
+        entry.yaw = rTargetYaw;
+      } else {
+        entry.x += (rTargetX - entry.x) * remotePosBlend;
+        entry.y += (rTargetY - entry.y) * remotePosBlend;
+        entry.z += (rTargetZ - entry.z) * remotePosBlend;
+        entry.yaw = lerpAngle(entry.yaw, rTargetYaw, remoteYawBlend);
+      }
+
+      entry.avatar.root.position.set(entry.x, entry.y, entry.z);
+      entry.avatar.root.rotation.y = entry.yaw;
+
+      if (!inAuction && entry.speed > 0.25) {
+        entry.walkCycle += frameDt * (entry.speed * 1.9);
+        const stride = Math.sin(entry.walkCycle);
+        entry.avatar.body.position.y = Math.abs(stride) * 0.12;
+        entry.avatar.body.rotation.z = stride * 0.065;
+        entry.avatar.leftFoot.position.z = 0.05 + stride * 0.18;
+        entry.avatar.rightFoot.position.z = 0.05 - stride * 0.18;
+        entry.avatar.leftArm.rotation.x = -stride * 0.52;
+        entry.avatar.rightArm.rotation.x = stride * 0.52;
+      } else {
+        const idleBreath = Math.sin(this.elapsed * 2.6 + entry.x) * 0.02;
+        const seatedDrop = rSeated ? -0.14 : 0;
+        const targetArmX = rSeated ? -0.35 : inAuction ? -0.25 : 0;
+        const targetFootZ = rSeated ? 0.22 : 0.05;
+        entry.avatar.body.position.y += (idleBreath + seatedDrop - entry.avatar.body.position.y) * remoteIdleBlend;
+        entry.avatar.body.rotation.z += (0 - entry.avatar.body.rotation.z) * remoteIdleBlend;
+        entry.avatar.leftFoot.position.z += (targetFootZ - entry.avatar.leftFoot.position.z) * remoteIdleBlend;
+        entry.avatar.rightFoot.position.z += (targetFootZ - entry.avatar.rightFoot.position.z) * remoteIdleBlend;
+        entry.avatar.leftArm.rotation.x += (targetArmX - entry.avatar.leftArm.rotation.x) * remoteIdleBlend;
+        entry.avatar.rightArm.rotation.x += (targetArmX - entry.avatar.rightArm.rotation.x) * remoteIdleBlend;
+      }
+    });
+
+    // تحريك خفيف لمجسم بضاعة المزاد وهالته
+    if (this.animated.auctionItemGroup.visible) {
+      this.animated.auctionItemMesh.rotation.y = this.elapsed * 0.9;
+      this.animated.auctionItemMesh.position.y = 0.36 + Math.sin(this.elapsed * 2.6) * 0.05;
+      const haloPulse = 1.0 + Math.sin(this.elapsed * 3.0) * 0.08;
+      this.animated.auctionHaloRing.scale.set(haloPulse, haloPulse, 1);
+      this.animated.auctionHaloMat.opacity = 0.36 + Math.sin(this.elapsed * 3.0) * 0.1;
+    }
+
+    // حركة بيئية خفيفة (لا تُشغَّل على الستائر في وضع low لتخفيف المعالجة)
+    this.animated.scaleBeam.rotation.z = Math.sin(this.elapsed * 0.9) * 0.045;
+    const waterCycle = (this.elapsed * 0.55) % 1;
+    this.animated.waterRing.scale.setScalar(0.8 + waterCycle * 1.4);
+    const ringMat = this.animated.waterRing.material as THREE.MeshBasicMaterial;
+    ringMat.opacity = 0.55 * (1 - waterCycle);
+
+    if (this.quality !== "low") {
+      // وميض خفيف للفوانيس عبر مادة الهالة المشتركة (بدون أي إضاءة جديدة)
+      this.animated.haloMaterial.opacity =
+        0.2 + Math.sin(this.elapsed * 2.3) * 0.035 + Math.sin(this.elapsed * 5.7) * 0.02;
+      for (let i = 0; i < this.animated.curtains.length; i++) {
+        this.animated.curtains[i].rotation.z = Math.sin(this.elapsed * 1.3 + i * 0.9) * 0.04;
+      }
+    }
+
+    // متابعة ناعمة للكاميرا مع انتقال سلس إلى زاوية طاولة المزاد عند دخول المزاد
+    this.cameraDistance += (this.targetCameraDistance - this.cameraDistance) * (1 - Math.exp(-12 * frameDt));
+    const lookY = renderY + 1.25;
+    const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
+    this.desiredCamPos.set(
+      renderX + Math.sin(this.cameraYaw) * horizDist,
+      lookY + Math.sin(this.cameraPitch) * this.cameraDistance,
+      renderZ + Math.cos(this.cameraYaw) * horizDist
+    );
+    this.lookTarget.set(renderX, lookY, renderZ);
+
+    const targetBlend = inAuction ? 1 : 0;
+    this.auctionCamBlend += (targetBlend - this.auctionCamBlend) * (1 - Math.exp(-5.5 * frameDt));
+    if (this.auctionCamBlend > 0.001) {
+      this.desiredCamPos.lerp(this.auctionCamPos, this.auctionCamBlend);
+      this.lookTarget.lerp(this.auctionCamLook, this.auctionCamBlend);
+    }
+
+    this.camera.position.copy(this.desiredCamPos);
+    this.currentCamLook.lerp(this.lookTarget, 1 - Math.exp(-12 * frameDt));
+    this.camera.lookAt(this.currentCamLook);
+
+    this.renderer.render(this.scene, this.camera);
+
+    // تحديث عداد FPS والموقع كل نصف ثانية لتقليل الضغط على واجهة المتصفح
+    this.fpsFrames++;
+    this.fpsTimer += frameDt;
+    if (this.fpsTimer >= 0.5) {
+      this.currentFps = Math.round(this.fpsFrames / this.fpsTimer);
+      this.fpsFrames = 0;
+      this.fpsTimer = 0;
+      this.onTelemetry({
+        fps: this.currentFps,
+        x: renderX,
+        z: renderZ,
+        zone: p.zone,
+      });
+    }
+  }
+
+  private onResize(): void {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height, false);
+  }
+
+  private onPointerDown(e: PointerEvent): void {
+    if (e.button !== 0 && e.button !== 2) return;
+    this.isDragging = true;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+  }
+
+  private onPointerMove(e: PointerEvent): void {
+    if (!this.isDragging) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+
+    this.cameraYaw -= dx * 0.0065;
+    this.cameraPitch = Math.max(0.28, Math.min(1.18, this.cameraPitch + dy * 0.0055));
+  }
+
+  private onWheel(e: WheelEvent): void {
+    e.preventDefault();
+    this.targetCameraDistance = Math.max(5.5, Math.min(18.0, this.targetCameraDistance + e.deltaY * 0.008));
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    this.movement.dispose();
+    this.avatar.dispose();
+    this.remoteAvatars.forEach((entry) => {
+      entry.avatar.dispose();
+      this.scene.remove(entry.avatar.root);
+    });
+    this.remoteAvatars.clear();
+    this.animated.dispose();
+
+    window.removeEventListener("resize", this.handleResizeBound);
+    document.removeEventListener("visibilitychange", this.handleVisibilityBound);
+    this.renderer.domElement.removeEventListener("pointerdown", this.handlePointerDownBound);
+    window.removeEventListener("pointermove", this.handlePointerMoveBound);
+    window.removeEventListener("pointerup", this.handlePointerUpBound);
+    window.removeEventListener("pointercancel", this.handlePointerUpBound);
+    this.renderer.domElement.removeEventListener("wheel", this.handleWheelBound);
+    this.renderer.domElement.removeEventListener("contextmenu", this.handleContextMenuBound);
+
+    this.renderer.dispose();
+    this.renderer.domElement.remove();
+  }
+}

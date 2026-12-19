@@ -264,9 +264,12 @@ export class NetworkClient {
       this.httpUrl = wsUrl
         .replace(/^wss:\/\//i, "https://")
         .replace(/^ws:\/\//i, "http://");
-    } else {
+    } else if (window.location.port === "5173") {
       wsUrl = `${wsProtocol}://${window.location.hostname}:2567`;
       this.httpUrl = `${httpProtocol}://${window.location.hostname}:2567`;
+    } else {
+      wsUrl = `${wsProtocol}://${window.location.host}`;
+      this.httpUrl = `${httpProtocol}://${window.location.host}`;
     }
 
     this.client = new Client(wsUrl);

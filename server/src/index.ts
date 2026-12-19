@@ -1,4 +1,7 @@
 import "dotenv/config";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import http from "http";
 import express from "express";
 import cors from "cors";
@@ -11,6 +14,10 @@ import { sanitizeRoomCode } from "../../shared/src";
 const PORT = Number(process.env.PORT) || 2567;
 const HOST = "0.0.0.0";
 
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const clientDistDir = path.resolve(currentDir, "../../client/dist");
+const clientIndexHtml = path.join(clientDistDir, "index.html");
+
 function normalizeOrigin(origin: string): string {
   return origin.trim().replace(/\/+$/, "").toLowerCase();
 }
@@ -22,6 +29,13 @@ const configuredOrigins = rawClientOrigins
       .map(normalizeOrigin)
       .filter(Boolean)
   : [];
+
+if (configuredOrigins.length > 0 && process.env.RENDER_EXTERNAL_URL) {
+  const renderOrigin = normalizeOrigin(process.env.RENDER_EXTERNAL_URL);
+  if (renderOrigin && !configuredOrigins.includes(renderOrigin)) {
+    configuredOrigins.push(renderOrigin);
+  }
+}
 
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
@@ -66,6 +80,49 @@ app.get("/api/room/:code", (req, res) => {
   }
   res.json({ roomCode: code, roomId });
 });
+
+const RESERVED_ROUTE_RE = /^\/(health|api|matchmake|colyseus)(\/|$)/i;
+
+if (fs.existsSync(clientDistDir) && fs.existsSync(clientIndexHtml)) {
+  app.use((req, res, next) => {
+    if (req.headers.upgrade || RESERVED_ROUTE_RE.test(req.path)) {
+      next();
+      return;
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    if (decodedPath.includes("\0")) {
+      res.status(400).end();
+      return;
+    }
+    const candidate = path.resolve(clientDistDir, "." + decodedPath);
+    const relative = path.relative(clientDistDir, candidate);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      res.status(403).end();
+      return;
+    }
+    next();
+  });
+
+  app.use(express.static(clientDistDir));
+
+  app.get("*", (req, res, next) => {
+    if (req.headers.upgrade || RESERVED_ROUTE_RE.test(req.path)) {
+      next();
+      return;
+    }
+    if (path.extname(req.path) !== "") {
+      next();
+      return;
+    }
+    res.sendFile(clientIndexHtml);
+  });
+}
 
 const httpServer = http.createServer(app);
 const gameServer = new Server({

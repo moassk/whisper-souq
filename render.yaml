@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: whisper-souq
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev --prefix shared && npm install --include=dev --prefix server && npm install --include=dev --prefix client && npm run build --prefix server && npm run build --prefix client
+    startCommand: npm run start --prefix server
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production

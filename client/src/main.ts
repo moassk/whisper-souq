@@ -89,6 +89,7 @@ class WhisperSouqApp {
   private lastReversePriceSound = -1;
   private lastVaultPhaseSound = "";
   private gameOverSoundPlayed = false;
+  private showHelpModal = false;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -125,6 +126,9 @@ class WhisperSouqApp {
         if (snap.phase !== "market_break") {
           this.spyReport = null;
         }
+        if (snap.phase !== "inspection") {
+          this.inspectionDeals = [];
+        }
         if (snap.phase !== "event") {
           this.stopScaleTicker();
           this.eventState = null;
@@ -160,7 +164,7 @@ class WhisperSouqApp {
     });
 
     this.network.onPlayersSync((players, mySessionId) => {
-      this.engine?.syncRemotePlayers(players, mySessionId);
+      this.syncPlayersToEngine(players, mySessionId);
     });
 
     this.network.onDraftOptions((goods) => {
@@ -282,8 +286,111 @@ class WhisperSouqApp {
       this.render();
     });
 
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.showHelpModal) {
+        this.setHelpModalOpen(false);
+      }
+    });
+
     this.applyDocumentDirection();
     this.render();
+  }
+
+  private formatMerchantName(rawName: string, isBot = false): string {
+    const trimmed = rawName.trim();
+    if (!trimmed) return "?";
+    if (isBot && trimmed === "تاجر تجريبي") {
+      return this.t.botDefaultName;
+    }
+    const defMatch = /^تاجر #(\d+)$/.exec(trimmed);
+    if (defMatch) {
+      return `${this.t.merchantDefaultPrefix} #${defMatch[1]}`;
+    }
+    return trimmed;
+  }
+
+  private syncPlayersToEngine(players: SyncedRoomSnapshot["players"], mySessionId: string): void {
+    if (!this.engine) return;
+    const localized =
+      this.lang === "ar"
+        ? players
+        : players.map((p) => ({
+            ...p,
+            name: this.formatMerchantName(p.name, p.isBot),
+          }));
+    this.engine.syncRemotePlayers(localized, mySessionId);
+  }
+
+  private renderHelpModalHtml(): string {
+    const t = this.t;
+    return `
+      <div id="helpModalBackdrop" class="help-modal-backdrop" ${this.showHelpModal ? "" : "hidden"}>
+        <div class="help-modal-card" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
+          <div class="help-modal-head">
+            <div id="helpModalTitle" class="help-modal-title">📖 ${t.howToPlayTitle}</div>
+            <button id="helpCloseXBtn" class="help-close-x" type="button" aria-label="${t.closeBtn}">✕</button>
+          </div>
+          <p class="help-modal-intro">${t.howToPlayIntro}</p>
+          <div class="help-rules-grid">
+            <div class="help-rule-box">
+              <strong>${t.helpRuleRoundsTitle}</strong>
+              <p>${t.helpRuleRoundsBody}</p>
+            </div>
+            <div class="help-rule-box">
+              <strong>${t.helpRuleTraitsTitle}</strong>
+              <p>${t.helpRuleTraitsBody}</p>
+            </div>
+            <div class="help-rule-box">
+              <strong>${t.helpRuleGenTitle}</strong>
+              <p>${t.helpRuleGenBody}</p>
+            </div>
+            <div class="help-rule-box">
+              <strong>${t.helpRuleCardsTitle}</strong>
+              <p>${t.helpRuleCardsBody}</p>
+            </div>
+            <div class="help-rule-box">
+              <strong>${t.helpRuleEventsTitle}</strong>
+              <p>${t.helpRuleEventsBody}</p>
+            </div>
+            <div class="help-rule-box">
+              <strong>${t.helpRuleInspectorTitle}</strong>
+              <p>${t.helpRuleInspectorBody}</p>
+            </div>
+          </div>
+          <button id="helpCloseBtn" class="btn btn-primary btn-small" type="button" style="width:100%">${t.closeBtn}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  private setHelpModalOpen(open: boolean): void {
+    this.showHelpModal = open;
+    if (this.gameViewportMounted) {
+      this.renderInGameHelpModal();
+    } else {
+      this.render();
+    }
+  }
+
+  private renderInGameHelpModal(): void {
+    const host = document.getElementById("inGameHelpHost");
+    if (!host) return;
+    host.innerHTML = this.renderHelpModalHtml();
+    this.bindHelpModalEvents();
+  }
+
+  private bindHelpModalEvents(): void {
+    document.getElementById("helpOpenBtn")?.addEventListener("click", () => {
+      this.sound.playClick();
+      this.setHelpModalOpen(true);
+    });
+    document.getElementById("helpCloseXBtn")?.addEventListener("click", () => this.setHelpModalOpen(false));
+    document.getElementById("helpCloseBtn")?.addEventListener("click", () => this.setHelpModalOpen(false));
+    document.getElementById("helpModalBackdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.setHelpModalOpen(false);
+      }
+    });
   }
 
   private get t() {
@@ -388,6 +495,7 @@ class WhisperSouqApp {
     localStorage.setItem(LANG_STORAGE_KEY, this.lang);
     this.applyDocumentDirection();
     if (this.gameViewportMounted && this.snapshot) {
+      this.syncPlayersToEngine(this.snapshot.players, this.snapshot.mySessionId);
       this.updateGameHudText();
     } else {
       this.render();
@@ -515,7 +623,8 @@ class WhisperSouqApp {
     const topBarHtml = `
       <div class="top-bar">
         <span class="oasis-badge">🏮 ${this.t.milestoneTag}</span>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button id="helpOpenBtn" class="lang-btn" type="button">❓ ${this.t.howToPlayBtn}</button>
           <button id="soundToggleBtn" class="lang-btn" type="button">${this.getSoundButtonLabel()}</button>
           <button id="langToggleBtn" class="lang-btn" type="button">${this.t.langToggle}</button>
         </div>
@@ -558,8 +667,10 @@ class WhisperSouqApp {
             </div>
           </div>
         </main>
+        ${this.renderHelpModalHtml()}
       `;
       this.bindHomeEvents();
+      this.bindHelpModalEvents();
       return;
     }
 
@@ -577,7 +688,7 @@ class WhisperSouqApp {
           <div class="merchant-slot">
             <div class="merchant-info">
               <span class="avatar-dot" style="background:${player.color}">${i + 1}</span>
-              <strong>${this.escapeHtml(player.name)}</strong>
+              <strong>${this.escapeHtml(this.formatMerchantName(player.name, player.isBot))}</strong>
             </div>
             <div class="badges">
               ${isMe ? `<span class="tag tag-you">${this.t.youBadge}</span>` : ""}
@@ -654,9 +765,11 @@ class WhisperSouqApp {
           <button id="leaveRoomBtn" class="btn btn-danger" type="button">${this.t.leaveRoomBtn}</button>
         </div>
       </main>
+      ${this.renderHelpModalHtml()}
     `;
 
     this.bindLobbyEvents(snap.roomCode, inviteUrl);
+    this.bindHelpModalEvents();
   }
 
   private mountGameViewport(snap: SyncedRoomSnapshot): void {
@@ -666,7 +779,7 @@ class WhisperSouqApp {
     const isHost = Boolean(me?.isHost);
     const seatIndex = me?.seatIndex ?? 0;
     const myColor = me?.color ?? GAME_CONFIG.merchantColors[0];
-    const myName = me?.name ?? this.playerName;
+    const myName = this.formatMerchantName(me?.name ?? this.playerName, me?.isBot);
 
     this.root.innerHTML = `
       <div class="game-viewport">
@@ -686,13 +799,14 @@ class WhisperSouqApp {
           <div id="spyModal" class="spy-modal" hidden></div>
           <div id="eventPanel" class="event-panel" hidden></div>
           <div id="gameOverPanel" class="gameover-panel" hidden></div>
+          <div id="inGameHelpHost"></div>
 
           <div class="hud-top">
             <div class="hud-cluster">
               <span class="hud-pill">🏮 <span id="hudMilestone">${this.t.milestoneTag}</span></span>
               <span class="hud-pill">
                 <span class="hud-dot" style="background:${myColor}"></span>
-                <strong>${this.escapeHtml(myName)}</strong>
+                <strong id="hudMyName">${this.escapeHtml(myName)}</strong>
                 <span class="hud-code">${snap.roomCode}</span>
               </span>
               <span id="hudCoins" class="hud-pill">🪙 ${me?.coins ?? GAME_CONFIG.startingCoins}</span>
@@ -702,6 +816,7 @@ class WhisperSouqApp {
 
             <div class="hud-cluster">
               <span id="hudStats" class="hud-pill hud-stats">60 FPS | 0.0, 0.0</span>
+              <button id="hudHelpBtn" class="hud-btn hud-help-btn" type="button" title="${this.t.howToPlayBtn}" aria-label="${this.t.howToPlayBtn}">?</button>
               <button id="hudSoundBtn" class="hud-btn" type="button">${this.getSoundButtonLabel()}</button>
               <button id="hudQualityBtn" class="hud-btn" type="button">⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}</button>
               <button id="hudLangBtn" class="hud-btn" type="button">${this.t.langToggle}</button>
@@ -728,6 +843,10 @@ class WhisperSouqApp {
       </div>
     `;
 
+    document.getElementById("hudHelpBtn")?.addEventListener("click", () => {
+      this.sound.playClick();
+      this.setHelpModalOpen(!this.showHelpModal);
+    });
     document.getElementById("hudSoundBtn")?.addEventListener("click", () => this.toggleSound());
     document.getElementById("hudQualityBtn")?.addEventListener("click", () => this.cycleQuality());
     document.getElementById("hudLangBtn")?.addEventListener("click", () => this.toggleLanguage());
@@ -849,7 +968,7 @@ class WhisperSouqApp {
         onTelemetry: (data) => this.handleTelemetry(data),
         onLocalMove: (x, z, facingYaw, speed) => this.network.sendMove(x, z, facingYaw, speed),
       });
-      this.engine.syncRemotePlayers(snap.players, snap.mySessionId);
+      this.syncPlayersToEngine(snap.players, snap.mySessionId);
       this.syncEngineAuctionMode(snap);
     }
   }
@@ -896,6 +1015,31 @@ class WhisperSouqApp {
     if (!snap) return;
     const me = snap.players.find((p) => p.sessionId === snap.mySessionId);
 
+    const milestoneEl = document.getElementById("hudMilestone");
+    if (milestoneEl) milestoneEl.textContent = this.t.milestoneTag;
+
+    const myNameEl = document.getElementById("hudMyName");
+    if (myNameEl) myNameEl.textContent = this.formatMerchantName(me?.name ?? this.playerName, me?.isBot);
+
+    const helpBtn = document.getElementById("hudHelpBtn");
+    if (helpBtn) {
+      helpBtn.setAttribute("title", this.t.howToPlayBtn);
+      helpBtn.setAttribute("aria-label", this.t.howToPlayBtn);
+    }
+
+    const controlsEl = document.getElementById("hudControls");
+    if (controlsEl) {
+      controlsEl.innerHTML = `
+        <span>🎮 ${this.t.controlsMove}</span>
+        <span>⚡ ${this.t.controlsRun}</span>
+        <span>🎥 ${this.t.controlsOrbit}</span>
+        <span>🔍 ${this.t.controlsZoom}</span>
+      `;
+    }
+
+    const noticeEl = document.getElementById("hudNotice");
+    if (noticeEl) noticeEl.textContent = this.t.m1Notice;
+
     const coinsEl = document.getElementById("hudCoins");
     if (coinsEl) coinsEl.textContent = `🪙 ${me?.coins ?? 0} ${this.t.coinsUnit}`;
 
@@ -931,6 +1075,7 @@ class WhisperSouqApp {
     this.renderSpyModal();
     this.renderEventPanel();
     this.renderGameOverPanel();
+    this.renderInGameHelpModal();
   }
 
   private updatePhaseBar(): void {
@@ -941,7 +1086,7 @@ class WhisperSouqApp {
     const roundEl = document.getElementById("phaseRound");
     if (roundEl) roundEl.textContent = `${this.t.roundLabel} ${snap.round}/${GAME_CONFIG.totalRounds}`;
     const nameEl = document.getElementById("phaseName");
-    if (nameEl) nameEl.textContent = names ? `${names.ar} · ${names.en}` : snap.phase;
+    if (nameEl) nameEl.textContent = names ? (this.lang === "ar" ? names.ar : names.en) : snap.phase;
     const skipBtn = document.getElementById("hudSkipBtn") as HTMLButtonElement | null;
     if (skipBtn) {
       skipBtn.textContent = this.t.skipPhaseBtn;
@@ -1022,7 +1167,10 @@ class WhisperSouqApp {
     const t = this.t;
     const me = snap.players.find((p) => p.sessionId === snap.mySessionId);
     const coins = me?.coins ?? 0;
-    const nameOf = (id: string) => this.escapeHtml(snap.players.find((p) => p.sessionId === id)?.name ?? "?");
+    const nameOf = (id: string) => {
+      const p = snap.players.find((pl) => pl.sessionId === id);
+      return this.escapeHtml(p ? this.formatMerchantName(p.name, p.isBot) : "?");
+    };
     const isSeller = lot.sellerId === snap.mySessionId;
     const isLeading = lot.highBidderId === snap.mySessionId;
 
@@ -1088,7 +1236,10 @@ class WhisperSouqApp {
       return;
     }
     const t = this.t;
-    const nameOf = (id: string) => this.escapeHtml(snap.players.find((p) => p.sessionId === id)?.name ?? "?");
+    const nameOf = (id: string) => {
+      const p = snap.players.find((pl) => pl.sessionId === id);
+      return this.escapeHtml(p ? this.formatMerchantName(p.name, p.isBot) : "?");
+    };
     const hasBuyer = Boolean(r.buyerId && r.price > 0);
     const isProfit = r.profitLoss >= 0;
 
@@ -1122,7 +1273,10 @@ class WhisperSouqApp {
       return;
     }
     const t = this.t;
-    const nameOf = (id: string) => this.escapeHtml(snap.players.find((p) => p.sessionId === id)?.name ?? "?");
+    const nameOf = (id: string) => {
+      const p = snap.players.find((pl) => pl.sessionId === id);
+      return this.escapeHtml(p ? this.formatMerchantName(p.name, p.isBot) : "?");
+    };
     const me = snap.players.find((p) => p.sessionId === snap.mySessionId);
     const coins = me?.coins ?? 0;
 
@@ -1281,6 +1435,8 @@ class WhisperSouqApp {
       return;
     }
     const r = this.spyReport;
+    const rivalPlayer = this.snapshot?.players.find((p) => p.sessionId === r.rivalId);
+    const rivalDisplayName = this.formatMerchantName(r.rivalName, rivalPlayer?.isBot);
     const rows =
       r.items.length === 0
         ? `<p class="cargo-hint">${this.t.inventoryEmpty}</p>`
@@ -1296,7 +1452,7 @@ class WhisperSouqApp {
             .join("");
 
     el.innerHTML = `
-      <div class="reveal-title">🕵️ ${this.t.spyReportTitle}: ${this.escapeHtml(r.rivalName)}</div>
+      <div class="reveal-title">🕵️ ${this.t.spyReportTitle}: ${this.escapeHtml(rivalDisplayName)}</div>
       ${rows}
       <button id="closeSpyModalBtn" type="button" class="btn btn-primary btn-small" style="margin-top:8px">${this.t.closeBtn}</button>
     `;
@@ -1317,7 +1473,7 @@ class WhisperSouqApp {
         (s, idx) => `
         <div class="standing-row${idx === 0 ? " winner" : ""}">
           <div>
-            <strong>#${idx + 1} ${this.escapeHtml(s.name)}</strong>
+            <strong>#${idx + 1} ${this.escapeHtml(this.formatMerchantName(s.name, s.isBot))}</strong>
           </div>
           <div class="auction-chips">
             <span class="auction-chip">${t.cashLabel}: ${s.cash}</span>
@@ -1386,8 +1542,10 @@ class WhisperSouqApp {
 
     const t = this.t;
     const meta = RANDOM_EVENTS_META[ev.eventId];
-    const nameOf = (id: string) =>
-      this.escapeHtml(snap.players.find((p) => p.sessionId === id)?.name ?? "?");
+    const nameOf = (id: string) => {
+      const p = snap.players.find((pl) => pl.sessionId === id);
+      return this.escapeHtml(p ? this.formatMerchantName(p.name, p.isBot) : "?");
+    };
     const myId = snap.mySessionId;
     const me = snap.players.find((p) => p.sessionId === myId);
     const coins = me?.coins ?? 0;

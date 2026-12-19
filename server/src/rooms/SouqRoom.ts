@@ -723,6 +723,17 @@ export class SouqRoom extends Room<SouqState> {
       }
       await this.allowReconnection(client, 20);
       player.connected = true;
+      if (this.state.phase === "auction" && this.state.auctionSellerId === client.sessionId) {
+        const curLot = this.auctionLots[this.state.auctionLotIndex];
+        if (curLot) {
+          client.send("my_selling_lot_secret", {
+            goodId: curLot.good.id,
+            realPrice: curLot.good.realPrice,
+            condition: curLot.good.condition,
+            trait2: curLot.good.trait2,
+          });
+        }
+      }
       if (this.state.phase === "inspection") {
         client.send("inspection_state", { deals: this.inspectionPayload() });
       }
@@ -739,12 +750,7 @@ export class SouqRoom extends Room<SouqState> {
     } catch {
       const wasHost = player.isHost;
       this.state.players.delete(client.sessionId);
-      this.lastMoveAt.delete(client.sessionId);
-      this.draftOptions.delete(client.sessionId);
-      this.draftSelected.delete(client.sessionId);
-      this.playerInventory.delete(client.sessionId);
-      this.playerCards.delete(client.sessionId);
-      this.cardsBoughtRound.delete(client.sessionId);
+      this.cleanupRemovedParticipant(client.sessionId);
 
       const realPlayers = Array.from(this.state.players.values()).filter((p) => !p.isBot);
       if (realPlayers.length === 0) {
@@ -752,13 +758,7 @@ export class SouqRoom extends Room<SouqState> {
         this.removeDummyBot();
       } else {
         if (wasHost) realPlayers[0].isHost = true;
-        if (this.state.phase === "market_break") {
-          this.updateMarketReadyCounts();
-          if (this.state.marketTotalHumans > 0 && this.state.marketReadyCount >= this.state.marketTotalHumans) {
-            this.advancePhase();
-          }
-        }
-        if (this.state.phase === "draft") this.checkAllDraftDone();
+        this.handleActivePhaseAfterRemoval(client.sessionId);
       }
     }
   }
@@ -770,6 +770,84 @@ export class SouqRoom extends Room<SouqState> {
     this.lastMoveAt.clear();
     if (this.roomCode) {
       unregisterRoomCode(this.roomCode);
+    }
+  }
+
+  private cleanupRemovedParticipant(sessionId: string): void {
+    this.lastMoveAt.delete(sessionId);
+    this.draftOptions.delete(sessionId);
+    this.draftSelected.delete(sessionId);
+    this.playerInventory.delete(sessionId);
+    this.playerCards.delete(sessionId);
+    this.cardsBoughtRound.delete(sessionId);
+    this.armedDiscountByPlayer.delete(sessionId);
+    this.savedSellerPos.delete(sessionId);
+  }
+
+  private handleActivePhaseAfterRemoval(removedId: string): void {
+    if (this.state.phase === "market_break") {
+      this.updateMarketReadyCounts();
+      if (this.state.marketTotalHumans > 0 && this.state.marketReadyCount >= this.state.marketTotalHumans) {
+        this.advancePhase();
+      }
+      return;
+    }
+
+    if (this.state.phase === "draft") {
+      this.checkAllDraftDone();
+      return;
+    }
+
+    if (this.state.phase === "auction") {
+      // إذا كان المغادر هو أعلى مزايد على القطعة الجارية نلغي مزايدته حتى لا يعلّق السعر
+      if (this.lotTransitionTimer === null && this.state.auctionHighBidderId === removedId) {
+        this.state.auctionHighBid = 0;
+        this.state.auctionHighBidderId = "";
+      }
+      // إذا كان المغادر هو البائع الحالي ولم يزايد أحد بعد ننهي عرضه فوراً بدل انتظار 20 ثانية
+      if (
+        this.lotTransitionTimer === null &&
+        this.state.auctionSellerId === removedId &&
+        this.state.auctionHighBid === 0
+      ) {
+        this.startLot(this.state.auctionLotIndex + 1);
+      }
+      return;
+    }
+
+    if (this.state.phase === "event" && this.activeEvent) {
+      const ev = this.activeEvent;
+      ev.bets.delete(removedId);
+
+      if (ev.stage === "result") return;
+
+      if (ev.mode === "1v1" && ev.contestants.includes(removedId)) {
+        const survivorId = ev.contestants.find((id) => id !== removedId && this.state.players.has(id)) || "";
+        if (ev.stage === "betting") {
+          // إعادة الرهانات عند انسحاب أحد المتسابقين قبل بدء التحدي لمنع التعليق أو الاستغلال
+          ev.bets.forEach((bet, bettorId) => {
+            const bettor = this.state.players.get(bettorId);
+            if (bettor) bettor.coins = roundTo50(bettor.coins + bet.amount);
+          });
+          ev.bets.clear();
+          this.finishEvent(
+            "",
+            "غادر أحد المتسابقين قبل بدء التحدي وأُعيدت الرهانات.",
+            "A contestant left before the duel started; bets were refunded."
+          );
+        } else if (survivorId) {
+          const winName = this.state.players.get(survivorId)?.name ?? "?";
+          this.finishEvent(
+            survivorId,
+            `فاز ${winName} لانسحاب المنافس!`,
+            `${winName} wins by opponent forfeit!`
+          );
+        } else {
+          this.finishEvent("", "انتهت الفعالية لمغادرة المتسابقين.", "Event ended as contestants left.");
+        }
+      } else {
+        this.broadcastEventState();
+      }
     }
   }
 
@@ -866,8 +944,9 @@ export class SouqRoom extends Room<SouqState> {
         return;
       }
       this.startInspection();
-    } else {
+    } else if (this.inspectionDeals.length > 0) {
       this.inspectionDeals = [];
+      this.broadcast("inspection_state", { deals: [] });
     }
 
     if (phase === "market_break") {
@@ -1538,7 +1617,11 @@ export class SouqRoom extends Room<SouqState> {
   private startLot(index: number): void {
     this.clearPhaseTimer();
     this.armedDiscountByPlayer.clear();
-    const lot = this.auctionLots[index];
+    let nextIdx = index;
+    while (nextIdx < this.auctionLots.length && !this.state.players.has(this.auctionLots[nextIdx].sellerId)) {
+      nextIdx++;
+    }
+    const lot = this.auctionLots[nextIdx];
     if (!lot) {
       this.restoreAllSellers();
       this.advancePhase();
@@ -1546,7 +1629,7 @@ export class SouqRoom extends Room<SouqState> {
     }
     this.placeSellerOnStage(lot.sellerId);
     const s = this.state;
-    s.auctionLotIndex = index;
+    s.auctionLotIndex = nextIdx;
     s.auctionGoodId = lot.good.id;
     s.auctionCatalogId = lot.good.catalogId;
     s.auctionSellerId = lot.sellerId;
@@ -1910,13 +1993,14 @@ export class SouqRoom extends Room<SouqState> {
       clearInterval(this.dummyBotTimer);
       this.dummyBotTimer = null;
     }
-    if (this.state.players.has(DUMMY_BOT_ID)) {
+    const hadBot = this.state.players.has(DUMMY_BOT_ID);
+    if (hadBot) {
       this.state.players.delete(DUMMY_BOT_ID);
     }
-    this.draftOptions.delete(DUMMY_BOT_ID);
-    this.draftSelected.delete(DUMMY_BOT_ID);
-    this.playerInventory.delete(DUMMY_BOT_ID);
-    this.playerCards.delete(DUMMY_BOT_ID);
+    this.cleanupRemovedParticipant(DUMMY_BOT_ID);
+    if (hadBot && this.state.phase !== "lobby" && this.countRealPlayers() > 0) {
+      this.handleActivePhaseAfterRemoval(DUMMY_BOT_ID);
+    }
   }
 
   private pickNextDummyTarget(): void {

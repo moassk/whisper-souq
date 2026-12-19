@@ -189,6 +189,7 @@ class WhisperSouqApp {
       this.lastLotResult = r;
       this.sound.playGavel();
       if (r.buyerId && r.price > 0) {
+        this.engine?.triggerSaleCelebration(r.generation);
         const isProfit = r.profitLoss >= 0;
         setTimeout(() => this.sound.playReveal(isProfit), 260);
       }
@@ -219,6 +220,10 @@ class WhisperSouqApp {
 
     this.network.onGameOver((rows) => {
       this.standings = rows;
+      if (rows.length > 0) {
+        const topWealth = rows[0].totalWealth;
+        this.engine?.setExplicitLeaders(rows.filter((s) => s.totalWealth === topWealth).map((s) => s.sessionId));
+      }
       this.renderGameOverPanel();
     });
 

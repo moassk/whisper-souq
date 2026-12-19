@@ -72,7 +72,12 @@ export class SouqEngine {
   private onTelemetry: (data: SouqTelemetry) => void;
   private onLocalMove?: (x: number, z: number, facingYaw: number, speed: number) => void;
   private quality: QualityMode;
-  private readonly fog = new THREE.FogExp2("#1B1B3A", 0.016);
+  private readonly fog = new THREE.FogExp2("#171836", 0.0115);
+  private mySessionId = "";
+  private leaderIds = new Set<string>();
+  private activeItemGeneration: GoodGeneration = "royal";
+  private saleAnimTimer = 0;
+  private readonly saleAnimDuration = 1.3;
 
   private cameraYaw: number;
   private cameraPitch = 0.56;
@@ -193,6 +198,7 @@ export class SouqEngine {
     this.auctionState = state && state.active ? state : null;
     this.auctionSeatMap.clear();
     if (this.auctionState) {
+      this.mySessionId = this.auctionState.mySessionId || this.mySessionId;
       const sorted = [...this.auctionState.players].sort((a, b) => a.seatIndex - b.seatIndex);
       let seatSlot = 0;
       for (const p of sorted) {
@@ -200,18 +206,94 @@ export class SouqEngine {
         this.auctionSeatMap.set(p.sessionId, seatSlot % this.animated.auctionSeatPositions.length);
         seatSlot++;
       }
+      const gen: GoodGeneration = this.auctionState.generation || "royal";
+      this.applyGenerationModel(gen);
       this.animated.auctionItemGroup.visible = true;
-      const genColor =
-        (this.auctionState.generation && GENERATION_META[this.auctionState.generation]?.color) ||
-        "#E9C46A";
-      this.animated.auctionHaloMat.color.set(genColor);
-    } else {
+    } else if (this.saleAnimTimer <= 0) {
       this.animated.auctionItemGroup.visible = false;
     }
+    this.refreshRoleBadges();
+  }
+
+  private applyGenerationModel(gen: GoodGeneration): void {
+    this.activeItemGeneration = gen;
+    const models = this.animated.generationModels;
+    (Object.keys(models) as GoodGeneration[]).forEach((k) => {
+      const m = models[k];
+      m.root.visible = k === gen;
+      m.lidPivot.rotation.set(0, 0, 0);
+    });
+    models.perfumer.lidPivot.position.set(0, 0.4, 0);
+    const genColor = GENERATION_META[gen]?.color || "#E9C46A";
+    this.animated.auctionHaloMat.color.set(genColor);
+  }
+
+  public triggerSaleCelebration(generation?: GoodGeneration): void {
+    if (this.disposed) return;
+    if (!this.auctionState && generation) {
+      this.applyGenerationModel(generation);
+    }
+    this.saleAnimTimer = this.saleAnimDuration;
+    this.animated.auctionItemGroup.visible = true;
+
+    const particles = this.animated.saleParticles;
+    const count = particles.length;
+    for (let i = 0; i < count; i++) {
+      const slot = particles[i];
+      const ang = (i / count) * Math.PI * 2 + (i % 2) * 0.18;
+      const radialSpeed = 0.82 + (i % 4) * 0.24;
+      slot.mesh.position.set(Math.cos(ang) * 0.12, 0.44, Math.sin(ang) * 0.12);
+      slot.mesh.rotation.set(i * 0.5, i * 0.8, 0);
+      slot.vx = Math.cos(ang) * radialSpeed;
+      slot.vz = Math.sin(ang) * radialSpeed;
+      slot.vy = 2.0 + (i % 3) * 0.42;
+      slot.spinX = 5.2 + (i % 4) * 1.6;
+      slot.spinY = 6.4 + (i % 3) * 1.9;
+      slot.mesh.scale.setScalar(slot.baseScale);
+      slot.mesh.visible = true;
+    }
+  }
+
+  public setExplicitLeaders(ids: string[]): void {
+    if (this.disposed) return;
+    this.leaderIds.clear();
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i]) this.leaderIds.add(ids[i]);
+    }
+    this.refreshRoleBadges();
+  }
+
+  private refreshRoleBadges(): void {
+    const sellerId = this.auctionState?.active ? this.auctionState.sellerId : "";
+    this.avatar.setRoleBadges(
+      Boolean(this.mySessionId && sellerId === this.mySessionId),
+      Boolean(this.mySessionId && this.leaderIds.has(this.mySessionId))
+    );
+    this.remoteAvatars.forEach((entry, id) => {
+      entry.avatar.setRoleBadges(Boolean(sellerId && id === sellerId), this.leaderIds.has(id));
+    });
   }
 
   public syncRemotePlayers(players: SyncedPlayer[], mySessionId: string): void {
     if (this.disposed) return;
+    this.mySessionId = mySessionId;
+    this.leaderIds.clear();
+    if (players.length > 0) {
+      let maxCoins = -Infinity;
+      let minCoins = Infinity;
+      for (let i = 0; i < players.length; i++) {
+        const c = players[i].coins;
+        if (c > maxCoins) maxCoins = c;
+        if (c < minCoins) minCoins = c;
+      }
+      if (players.length === 1 || maxCoins > minCoins) {
+        for (let i = 0; i < players.length; i++) {
+          if (players[i].coins === maxCoins) {
+            this.leaderIds.add(players[i].sessionId);
+          }
+        }
+      }
+    }
     const activeIds = new Set<string>();
 
     for (let i = 0; i < players.length; i++) {
@@ -265,6 +347,7 @@ export class SouqEngine {
         this.remoteAvatars.delete(id);
       }
     });
+    this.refreshRoleBadges();
   }
 
   private applyQuality(mode: QualityMode): void {
@@ -428,22 +511,30 @@ export class SouqEngine {
       const stride = Math.sin(this.walkCycle);
       this.avatar.body.position.y = bob;
       this.avatar.body.rotation.z = tilt;
+      this.avatar.body.rotation.x = 0.03;
       this.avatar.leftFoot.position.z = 0.05 + stride * 0.18;
       this.avatar.rightFoot.position.z = 0.05 - stride * 0.18;
       this.avatar.leftArm.rotation.x = -stride * 0.52;
       this.avatar.rightArm.rotation.x = stride * 0.52;
     } else {
-      const idleBreath = Math.sin(this.elapsed * 2.6) * 0.02;
+      const idleBreath = Math.sin(this.elapsed * 2.5) * 0.024;
+      const idleSwayZ = Math.sin(this.elapsed * 1.35) * 0.022;
+      const idleSwayX = Math.cos(this.elapsed * 1.1) * 0.014;
       const seatedDrop = localSeated ? -0.14 : 0;
       const idleBlend = 1 - Math.exp(-10 * frameDt);
-      const targetArmX = localSeated ? -0.35 : inAuction ? -0.25 : 0;
+      const armBreath = Math.sin(this.elapsed * 2.5) * 0.035;
+      const targetArmX = (localSeated ? -0.35 : inAuction ? -0.25 : 0) + armBreath;
       const targetFootZ = localSeated ? 0.22 : 0.05;
       this.avatar.body.position.y += (idleBreath + seatedDrop - this.avatar.body.position.y) * idleBlend;
-      this.avatar.body.rotation.z += (0 - this.avatar.body.rotation.z) * idleBlend;
+      this.avatar.body.rotation.z += (idleSwayZ - this.avatar.body.rotation.z) * idleBlend;
+      this.avatar.body.rotation.x += (idleSwayX - this.avatar.body.rotation.x) * idleBlend;
       this.avatar.leftFoot.position.z += (targetFootZ - this.avatar.leftFoot.position.z) * idleBlend;
       this.avatar.rightFoot.position.z += (targetFootZ - this.avatar.rightFoot.position.z) * idleBlend;
       this.avatar.leftArm.rotation.x += (targetArmX - this.avatar.leftArm.rotation.x) * idleBlend;
       this.avatar.rightArm.rotation.x += (targetArmX - this.avatar.rightArm.rotation.x) * idleBlend;
+    }
+    if (this.avatar.leaderCrown.visible) {
+      this.avatar.leaderCrown.rotation.y = this.elapsed * 1.1;
     }
 
     // استيفاء ناعم لحركة بقية التجار الأونلاين والتاجر التجريبي
@@ -497,31 +588,87 @@ export class SouqEngine {
         const stride = Math.sin(entry.walkCycle);
         entry.avatar.body.position.y = Math.abs(stride) * 0.12;
         entry.avatar.body.rotation.z = stride * 0.065;
+        entry.avatar.body.rotation.x = 0.03;
         entry.avatar.leftFoot.position.z = 0.05 + stride * 0.18;
         entry.avatar.rightFoot.position.z = 0.05 - stride * 0.18;
         entry.avatar.leftArm.rotation.x = -stride * 0.52;
         entry.avatar.rightArm.rotation.x = stride * 0.52;
       } else {
-        const idleBreath = Math.sin(this.elapsed * 2.6 + entry.x) * 0.02;
+        const phaseSeed = entry.x * 0.7 + entry.z * 0.5;
+        const idleBreath = Math.sin(this.elapsed * 2.5 + phaseSeed) * 0.024;
+        const idleSwayZ = Math.sin(this.elapsed * 1.35 + phaseSeed) * 0.022;
+        const idleSwayX = Math.cos(this.elapsed * 1.1 + phaseSeed) * 0.014;
         const seatedDrop = rSeated ? -0.14 : 0;
-        const targetArmX = rSeated ? -0.35 : inAuction ? -0.25 : 0;
+        const armBreath = Math.sin(this.elapsed * 2.5 + phaseSeed) * 0.035;
+        const targetArmX = (rSeated ? -0.35 : inAuction ? -0.25 : 0) + armBreath;
         const targetFootZ = rSeated ? 0.22 : 0.05;
         entry.avatar.body.position.y += (idleBreath + seatedDrop - entry.avatar.body.position.y) * remoteIdleBlend;
-        entry.avatar.body.rotation.z += (0 - entry.avatar.body.rotation.z) * remoteIdleBlend;
+        entry.avatar.body.rotation.z += (idleSwayZ - entry.avatar.body.rotation.z) * remoteIdleBlend;
+        entry.avatar.body.rotation.x += (idleSwayX - entry.avatar.body.rotation.x) * remoteIdleBlend;
         entry.avatar.leftFoot.position.z += (targetFootZ - entry.avatar.leftFoot.position.z) * remoteIdleBlend;
         entry.avatar.rightFoot.position.z += (targetFootZ - entry.avatar.rightFoot.position.z) * remoteIdleBlend;
         entry.avatar.leftArm.rotation.x += (targetArmX - entry.avatar.leftArm.rotation.x) * remoteIdleBlend;
         entry.avatar.rightArm.rotation.x += (targetArmX - entry.avatar.rightArm.rotation.x) * remoteIdleBlend;
       }
+      if (entry.avatar.leaderCrown.visible) {
+        entry.avatar.leaderCrown.rotation.y = this.elapsed * 1.1;
+      }
     });
 
-    // تحريك خفيف لمجسم بضاعة المزاد وهالته
+    // تحريك مجسم بضاعة المزاد وهالته + أنيميشن لحظة البيع بالعملات والشرارات المعاد استخدامها
+    let saleLift = 0;
+    let saleSpinBoost = 0;
+    if (this.saleAnimTimer > 0) {
+      this.saleAnimTimer = Math.max(0, this.saleAnimTimer - frameDt);
+      const prog = 1 - this.saleAnimTimer / this.saleAnimDuration;
+      const arc = Math.sin(Math.min(1, prog * 1.2) * Math.PI);
+      saleLift = arc * 0.28;
+      saleSpinBoost = arc * 2.2;
+
+      const activeModel = this.animated.generationModels[this.activeItemGeneration];
+      if (this.activeItemGeneration === "royal" || this.activeItemGeneration === "treasure") {
+        activeModel.lidPivot.rotation.x = -arc * 0.72;
+      } else if (this.activeItemGeneration === "perfumer") {
+        activeModel.lidPivot.position.y = 0.4 + arc * 0.18;
+        activeModel.lidPivot.rotation.y = prog * 6.0;
+      } else {
+        activeModel.lidPivot.rotation.x = arc * 1.25;
+        activeModel.lidPivot.rotation.y = prog * 7.2;
+      }
+
+      const particles = this.animated.saleParticles;
+      for (let i = 0; i < particles.length; i++) {
+        const slot = particles[i];
+        slot.vy -= 4.9 * frameDt;
+        slot.mesh.position.x += slot.vx * frameDt;
+        slot.mesh.position.y = Math.max(0.03, slot.mesh.position.y + slot.vy * frameDt);
+        slot.mesh.position.z += slot.vz * frameDt;
+        slot.mesh.rotation.x += slot.spinX * frameDt;
+        slot.mesh.rotation.y += slot.spinY * frameDt;
+        const fade = Math.max(0.001, (1 - prog) * slot.baseScale);
+        slot.mesh.scale.setScalar(fade);
+      }
+
+      if (this.saleAnimTimer === 0) {
+        for (let i = 0; i < particles.length; i++) {
+          particles[i].mesh.visible = false;
+        }
+        activeModel.lidPivot.rotation.set(0, 0, 0);
+        this.animated.generationModels.perfumer.lidPivot.position.set(0, 0.4, 0);
+        if (!this.auctionState?.active) {
+          this.animated.auctionItemGroup.visible = false;
+        }
+      }
+    } else if (this.animated.auctionItemGroup.visible && this.activeItemGeneration === "traveler") {
+      this.animated.generationModels.traveler.lidPivot.rotation.z = this.elapsed * 1.35;
+    }
+
     if (this.animated.auctionItemGroup.visible) {
-      this.animated.auctionItemMesh.rotation.y = this.elapsed * 0.9;
-      this.animated.auctionItemMesh.position.y = 0.36 + Math.sin(this.elapsed * 2.6) * 0.05;
-      const haloPulse = 1.0 + Math.sin(this.elapsed * 3.0) * 0.08;
+      this.animated.auctionItemMesh.rotation.y = this.elapsed * 0.9 + saleSpinBoost;
+      this.animated.auctionItemMesh.position.y = 0.34 + Math.sin(this.elapsed * 2.6) * 0.048 + saleLift;
+      const haloPulse = 1.0 + Math.sin(this.elapsed * 3.0) * 0.08 + saleLift * 0.85;
       this.animated.auctionHaloRing.scale.set(haloPulse, haloPulse, 1);
-      this.animated.auctionHaloMat.opacity = 0.36 + Math.sin(this.elapsed * 3.0) * 0.1;
+      this.animated.auctionHaloMat.opacity = Math.min(0.75, 0.36 + Math.sin(this.elapsed * 3.0) * 0.1 + saleLift);
     }
 
     // حركة بيئية خفيفة (لا تُشغَّل على الستائر في وضع low لتخفيف المعالجة)

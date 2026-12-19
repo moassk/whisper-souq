@@ -1,7 +1,22 @@
 import * as THREE from "three";
-import { SOUQ_LAYOUT } from "../../../shared/src";
+import { GoodGeneration, SOUQ_LAYOUT } from "../../../shared/src";
 
 export type QualityMode = "low" | "balanced" | "high";
+
+export interface GenerationModelRefs {
+  root: THREE.Group;
+  lidPivot: THREE.Group;
+}
+
+export interface SaleParticleSlot {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  spinX: number;
+  spinY: number;
+  baseScale: number;
+}
 
 export interface SouqAnimatedRefs {
   curtains: THREE.Mesh[];
@@ -13,6 +28,8 @@ export interface SouqAnimatedRefs {
   moonLight: THREE.DirectionalLight;
   auctionItemGroup: THREE.Group;
   auctionItemMesh: THREE.Group;
+  generationModels: Record<GoodGeneration, GenerationModelRefs>;
+  saleParticles: SaleParticleSlot[];
   auctionHaloMat: THREE.MeshBasicMaterial;
   auctionHaloRing: THREE.Mesh;
   auctionSeatPositions: Array<{ x: number; y: number; z: number; yaw: number }>;
@@ -27,7 +44,10 @@ export interface MerchantAvatarRefs {
   rightFoot: THREE.Mesh;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
+  sellerBadge: THREE.Group;
+  leaderCrown: THREE.Group;
   setNameLabel: (name: string) => void;
+  setRoleBadges: (isSeller: boolean, isLeader: boolean) => void;
   dispose: () => void;
 }
 
@@ -42,10 +62,10 @@ function createGlowDiscTexture(): THREE.CanvasTexture {
   const ctx = canvas.getContext("2d");
   if (ctx) {
     const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
-    grad.addColorStop(0.0, "rgba(255, 190, 95, 0.55)");
-    grad.addColorStop(0.42, "rgba(255, 170, 65, 0.24)");
-    grad.addColorStop(0.75, "rgba(244, 150, 40, 0.08)");
-    grad.addColorStop(1.0, "rgba(244, 150, 40, 0.0)");
+    grad.addColorStop(0.0, "rgba(255, 206, 112, 0.66)");
+    grad.addColorStop(0.42, "rgba(255, 178, 72, 0.30)");
+    grad.addColorStop(0.75, "rgba(244, 152, 42, 0.10)");
+    grad.addColorStop(1.0, "rgba(244, 152, 42, 0.0)");
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
   }
@@ -205,6 +225,25 @@ export function createMerchantAvatar(colorHex: string, labelName?: string): Merc
   freezeStatic(sashFront);
   body.add(sashFront);
 
+  // إبزيم ذهبي وجراب نقود صغير على الحزام لإغناء تفاصيل التاجر
+  const goldTrimMat = makeMat("#E9C46A");
+  const buckle = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14, 0.11, 0.06)), goldTrimMat);
+  buckle.position.set(0, 0.46, 0.36);
+  freezeStatic(buckle);
+  body.add(buckle);
+
+  const coinPouch = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.085, 7, 6)), makeMat("#8a542d"));
+  coinPouch.scale.set(1, 1.18, 0.85);
+  coinPouch.position.set(0.33, 0.41, 0.16);
+  freezeStatic(coinPouch);
+  body.add(coinPouch);
+
+  const collarTrim = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.24, 0.038, 6, 12)), goldTrimMat);
+  collarTrim.rotation.x = Math.PI / 2 + 0.08;
+  collarTrim.position.set(0, 1.04, 0.02);
+  freezeStatic(collarTrim);
+  body.add(collarTrim);
+
   // أكمام وأيادي بسيطة تتأرجح بسلاسة أثناء المشي (مفصل عند الكتف)
   const skinMat = makeMat("#e8be96");
   const sleeveGeo = trackGeo(new THREE.CylinderGeometry(0.095, 0.125, 0.44, 7));
@@ -277,6 +316,70 @@ export function createMerchantAvatar(colorHex: string, labelName?: string): Merc
   freezeStatic(brooch);
   body.add(brooch);
 
+  // ريشة خفيفة وزينة عمامة شرقية
+  const plume = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.055, 0.24, 5)), makeMat("#F3E0B8"));
+  plume.position.set(0.04, 1.72, 0.29);
+  plume.rotation.x = -0.28;
+  plume.rotation.z = -0.18;
+  freezeStatic(plume);
+  body.add(plume);
+
+  // شارة البائع الحالي (طوق أرضي مضيء + قلادة البائع الذهبية)
+  const sellerBadge = new THREE.Group();
+  sellerBadge.visible = false;
+  const sellerRingMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: "#FFB347",
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  const sellerRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(0.48, 0.62, 18)), sellerRingMat);
+  sellerRing.rotation.x = -Math.PI / 2;
+  sellerRing.position.y = 0.045;
+  freezeStatic(sellerRing);
+  sellerBadge.add(sellerRing);
+
+  const sellerMedallion = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.09, 0)),
+    trackMat(new THREE.MeshBasicMaterial({ color: "#FFE082" }))
+  );
+  sellerMedallion.position.set(0, 0.9, 0.39);
+  freezeStatic(sellerMedallion);
+  sellerBadge.add(sellerMedallion);
+  root.add(sellerBadge);
+
+  // تاج المتصدر الحالي في الثروة (Low-poly فوق العمامة)
+  const leaderCrown = new THREE.Group();
+  leaderCrown.position.set(0, 1.82, -0.01);
+  leaderCrown.visible = false;
+  const crownGoldMat = trackMat(new THREE.MeshBasicMaterial({ color: "#FFD166", side: THREE.DoubleSide }));
+  const crownGemMat = trackMat(new THREE.MeshBasicMaterial({ color: "#E76F51" }));
+  const crownBand = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.155, 0.09, 8, 1, true)), crownGoldMat);
+  freezeStatic(crownBand);
+  leaderCrown.add(crownBand);
+
+  const crownSpikeGeo = trackGeo(new THREE.ConeGeometry(0.045, 0.12, 4));
+  for (let i = 0; i < 4; i++) {
+    const ang = (i * Math.PI) / 2;
+    const spike = new THREE.Mesh(crownSpikeGeo, crownGoldMat);
+    spike.position.set(Math.cos(ang) * 0.16, 0.095, Math.sin(ang) * 0.16);
+    freezeStatic(spike);
+    leaderCrown.add(spike);
+  }
+  const crownFrontGem = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.04, 0)), crownGemMat);
+  crownFrontGem.position.set(0, 0.02, 0.175);
+  freezeStatic(crownFrontGem);
+  leaderCrown.add(crownFrontGem);
+  body.add(leaderCrown);
+
+  const setRoleBadges = (isSeller: boolean, isLeader: boolean) => {
+    if (sellerBadge.visible !== isSeller) sellerBadge.visible = isSeller;
+    if (leaderCrown.visible !== isLeader) leaderCrown.visible = isLeader;
+  };
+
   // لوحة اسم فوق رأس اللاعبين الآخرين (تُنشأ فقط عند تمرير اسم لتخفيف العبء)
   let nameSprite: THREE.Sprite | null = null;
   let nameMat: THREE.SpriteMaterial | null = null;
@@ -298,7 +401,7 @@ export function createMerchantAvatar(colorHex: string, labelName?: string): Merc
         depthWrite: false,
       });
       nameSprite = new THREE.Sprite(nameMat);
-      nameSprite.position.set(0, 2.22, 0);
+      nameSprite.position.set(0, 2.34, 0);
       nameSprite.scale.set(2.2, 0.55, 1);
       root.add(nameSprite);
       nameTex = nextTex;
@@ -322,7 +425,10 @@ export function createMerchantAvatar(colorHex: string, labelName?: string): Merc
     rightFoot,
     leftArm,
     rightArm,
+    sellerBadge,
+    leaderCrown,
     setNameLabel,
+    setRoleBadges,
     dispose: () => {
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
@@ -371,15 +477,15 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
   const wallH = SOUQ_LAYOUT.wallHeight;
   const wallT = SOUQ_LAYOUT.wallThickness;
 
-  // السماء والضباب الليلي الكحلي
-  scene.background = new THREE.Color("#1B1B3A");
-  scene.fog = new THREE.FogExp2("#1B1B3A", 0.016);
+  // السماء والضباب الليلي الكحلي المتوازن لإبراز المنصة الدافئة بوضوح أعلى
+  scene.background = new THREE.Color("#161733");
+  scene.fog = new THREE.FogExp2("#171836", 0.0115);
 
-  // إضاءة أساسية خفيفة جداً (مصباح سماء + ضوء قمر واحد فقط ثابت الظلال)
-  const hemiLight = new THREE.HemisphereLight(0x8891cf, 0x5d412d, 1.05);
+  // إضاءة أساسية مضبوطة التباين والدفء (دون إضافة مصابيح جديدة أو رفع دقة الظلال)
+  const hemiLight = new THREE.HemisphereLight(0x98a6ea, 0x885834, 1.18);
   scene.add(hemiLight);
 
-  const moonLight = new THREE.DirectionalLight(0xd9e4ff, 0.85);
+  const moonLight = new THREE.DirectionalLight(0xfff0d4, 1.08);
   moonLight.position.set(14, 24, -18);
   moonLight.castShadow = true;
   moonLight.shadow.mapSize.width = 512;
@@ -395,7 +501,7 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
   scene.add(moonLight);
 
   // مصباح مركزي واحد يُفعَّل فقط في وضع الجودة «عالية»
-  const centerLight = new THREE.PointLight(0xffb347, 45, 24, 1.35);
+  const centerLight = new THREE.PointLight(0xffbe5c, 54, 26, 1.25);
   centerLight.position.set(0, 6.2, 0);
   centerLight.visible = false;
   scene.add(centerLight);
@@ -427,7 +533,7 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
   freezeStatic(moonMesh);
   scene.add(moonMesh);
 
-  const moonCut = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(2.55, 14, 12)), getBasic("#1B1B3A"));
+  const moonCut = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(2.55, 14, 12)), getBasic("#161733"));
   moonCut.position.set(-16.9, 22.8, -30.8);
   freezeStatic(moonCut);
   scene.add(moonCut);
@@ -609,9 +715,10 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
   freezeStatic(stageTrim);
   stageGroup.add(stageTrim);
 
-  // هالة إضاءة دافئة مرسومة على المنصة
-  addLightPool(stageGroup, 0, stageCfg.height + 0.03, 0, 9.6);
-  addLightPool(scene, 0, 0.025, 0, 15.5);
+  // هالة إضاءة دافئة مرسومة على المنصة وحول طاولة المزاد لإبرازها بدون مصابيح إضافية
+  addLightPool(stageGroup, 0, stageCfg.height + 0.03, 0, 10.4);
+  addLightPool(stageGroup, 0, stageCfg.height + 0.038, 0.28, 5.2);
+  addLightPool(scene, 0, 0.025, 0, 16.5);
 
   // الميزان النحاسي العملاق (موضوع خلف طاولة المزاد كخلفية ملكية)
   const brassMat = getLambert("#e0ad48");
@@ -812,41 +919,244 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
   auctionItemGroup.add(auctionHaloDisc);
 
   const auctionItemMesh = new THREE.Group();
-  auctionItemMesh.position.y = 0.36;
+  auctionItemMesh.position.y = 0.34;
 
-  const crateBody = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.66, 0.52, 0.58)),
-    getLambert("#8a542d")
+  // 1) نموذج الجيل الملكي (صندوق خزينة مذهّب بتاج ملكي فوق الغطاء المتحرك)
+  const royalRoot = new THREE.Group();
+  const royalBase = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.68, 0.38, 0.56)),
+    getLambert("#5c361c")
   );
-  auctionItemMesh.add(crateBody);
+  royalBase.position.y = -0.05;
+  royalRoot.add(royalBase);
 
-  const crateLid = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.7, 0.14, 0.62)),
-    getLambert("#a86b3a")
-  );
-  crateLid.position.y = 0.28;
-  auctionItemMesh.add(crateLid);
-
-  const crateBand = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.72, 0.09, 0.64)),
+  const royalBand = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.72, 0.08, 0.6)),
     brassMat
   );
-  crateBand.position.y = 0.08;
-  auctionItemMesh.add(crateBand);
+  royalBand.position.y = 0.06;
+  royalRoot.add(royalBand);
 
-  const crateClasp = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.16, 0.18, 0.08)),
-    getBasic("#F4A300")
+  const royalClasp = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.15, 0.16, 0.07)),
+    getBasic("#FFD166")
   );
-  crateClasp.position.set(0, 0.14, 0.31);
-  auctionItemMesh.add(crateClasp);
+  royalClasp.position.set(0, 0.1, 0.3);
+  royalRoot.add(royalClasp);
 
-  const crateGem = new THREE.Mesh(
-    trackGeo(new THREE.OctahedronGeometry(0.18, 0)),
-    auctionHaloMat
+  const royalLidPivot = new THREE.Group();
+  royalLidPivot.position.set(0, 0.14, -0.26);
+  const royalLid = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.7, 0.13, 0.58)),
+    getLambert("#8c5628")
   );
-  crateGem.position.y = 0.62;
-  auctionItemMesh.add(crateGem);
+  royalLid.position.set(0, 0.065, 0.26);
+  royalLidPivot.add(royalLid);
+
+  const royalCrownRing = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.2, 0.16, 0.12, 8)),
+    getLambert("#E9C46A")
+  );
+  royalCrownRing.position.set(0, 0.19, 0.26);
+  royalLidPivot.add(royalCrownRing);
+
+  const royalSpikeGeo = trackGeo(new THREE.ConeGeometry(0.05, 0.13, 4));
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + Math.PI / 4;
+    const sp = new THREE.Mesh(royalSpikeGeo, getBasic("#FFD166"));
+    sp.position.set(Math.cos(a) * 0.15, 0.29, 0.26 + Math.sin(a) * 0.15);
+    royalLidPivot.add(sp);
+  }
+  const royalGem = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.1, 0)),
+    getBasic("#FFE082")
+  );
+  royalGem.position.set(0, 0.34, 0.26);
+  royalLidPivot.add(royalGem);
+  royalRoot.add(royalLidPivot);
+  auctionItemMesh.add(royalRoot);
+
+  // 2) نموذج جيل العطّارين (قارورة مسك وعود فيروزية مزخرفة بغطاء مخروطي)
+  const perfumerRoot = new THREE.Group();
+  perfumerRoot.visible = false;
+  const flaskFoot = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.24, 0.3, 0.1, 12)),
+    brassMat
+  );
+  flaskFoot.position.y = -0.2;
+  perfumerRoot.add(flaskFoot);
+
+  const flaskBelly = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.32, 12, 10)),
+    getLambert("#2A9D8F")
+  );
+  flaskBelly.scale.set(1, 0.92, 1);
+  flaskBelly.position.y = 0.02;
+  perfumerRoot.add(flaskBelly);
+
+  const flaskCollar = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.25, 0.038, 6, 16)),
+    brassMat
+  );
+  flaskCollar.rotation.x = Math.PI / 2;
+  flaskCollar.position.y = 0.14;
+  perfumerRoot.add(flaskCollar);
+
+  const flaskNeck = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.1, 0.15, 0.24, 10)),
+    getLambert("#1f7a70")
+  );
+  flaskNeck.position.y = 0.28;
+  perfumerRoot.add(flaskNeck);
+
+  const perfumerLidPivot = new THREE.Group();
+  perfumerLidPivot.position.set(0, 0.4, 0);
+  const flaskStopper = new THREE.Mesh(
+    trackGeo(new THREE.ConeGeometry(0.13, 0.24, 8)),
+    getBasic("#80dad0")
+  );
+  flaskStopper.position.y = 0.11;
+  perfumerLidPivot.add(flaskStopper);
+  const flaskFinial = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.06, 7, 6)),
+    getBasic("#FFD166")
+  );
+  flaskFinial.position.y = 0.24;
+  perfumerLidPivot.add(flaskFinial);
+  perfumerRoot.add(perfumerLidPivot);
+  auctionItemMesh.add(perfumerRoot);
+
+  // 3) نموذج جيل الرحّالة (إسطرلاب وبوصلة فلكية بحلقات دوّارة)
+  const travelerRoot = new THREE.Group();
+  travelerRoot.visible = false;
+  const astroBase = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.26, 0.34, 0.12, 12)),
+    darkBrassMat
+  );
+  astroBase.position.y = -0.19;
+  travelerRoot.add(astroBase);
+
+  const astroStem = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.06, 0.08, 0.16, 8)),
+    brassMat
+  );
+  astroStem.position.y = -0.07;
+  travelerRoot.add(astroStem);
+
+  const astroOuterRing = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.32, 0.042, 7, 20)),
+    brassMat
+  );
+  astroOuterRing.position.y = 0.24;
+  travelerRoot.add(astroOuterRing);
+
+  const travelerLidPivot = new THREE.Group();
+  travelerLidPivot.position.set(0, 0.24, 0);
+  const astroInnerRing = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.22, 0.03, 6, 16)),
+    getLambert("#6FA8DC")
+  );
+  astroInnerRing.rotation.y = Math.PI / 3;
+  travelerLidPivot.add(astroInnerRing);
+
+  const astroCrossBar = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.42, 0.04, 0.04)),
+    brassMat
+  );
+  astroCrossBar.rotation.z = Math.PI / 5;
+  travelerLidPivot.add(astroCrossBar);
+
+  const astroStarCore = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.11, 0)),
+    getBasic("#9ad0ff")
+  );
+  travelerLidPivot.add(astroStarCore);
+  travelerRoot.add(travelerLidPivot);
+  auctionItemMesh.add(travelerRoot);
+
+  // 4) نموذج جيل الكنوز (علبة مخملية مفتوحة بياقوتة وجواهر متلألئة)
+  const treasureRoot = new THREE.Group();
+  treasureRoot.visible = false;
+  const casketBase = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.36, 0)),
+    getLambert("#782935")
+  );
+  casketBase.scale.set(1.15, 0.52, 1.0);
+  casketBase.position.y = -0.06;
+  treasureRoot.add(casketBase);
+
+  const casketRim = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.34, 0.04, 6, 14)),
+    brassMat
+  );
+  casketRim.rotation.x = Math.PI / 2;
+  casketRim.position.y = 0.05;
+  treasureRoot.add(casketRim);
+
+  const mainRuby = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.2, 0)),
+    getBasic("#FF7B5C")
+  );
+  mainRuby.scale.set(0.95, 1.25, 0.95);
+  mainRuby.position.y = 0.22;
+  treasureRoot.add(mainRuby);
+
+  const sideGemGeo = trackGeo(new THREE.OctahedronGeometry(0.085, 0));
+  const sideEmerald = new THREE.Mesh(sideGemGeo, getBasic("#52e3c2"));
+  sideEmerald.position.set(-0.18, 0.12, 0.12);
+  treasureRoot.add(sideEmerald);
+
+  const sidePearl = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.075, 8, 7)),
+    getBasic("#FFF3D6")
+  );
+  sidePearl.position.set(0.18, 0.12, 0.11);
+  treasureRoot.add(sidePearl);
+
+  const treasureLidPivot = new THREE.Group();
+  treasureLidPivot.position.set(0, 0.08, -0.26);
+  const casketOpenBack = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.54, 0.09, 0.42)),
+    getLambert("#9E3645")
+  );
+  casketOpenBack.position.set(0, 0.12, 0.06);
+  casketOpenBack.rotation.x = -0.78;
+  treasureLidPivot.add(casketOpenBack);
+  treasureRoot.add(treasureLidPivot);
+  auctionItemMesh.add(treasureRoot);
+
+  const generationModels: Record<GoodGeneration, GenerationModelRefs> = {
+    royal: { root: royalRoot, lidPivot: royalLidPivot },
+    perfumer: { root: perfumerRoot, lidPivot: perfumerLidPivot },
+    traveler: { root: travelerRoot, lidPivot: travelerLidPivot },
+    treasure: { root: treasureRoot, lidPivot: treasureLidPivot },
+  };
+
+  // حوض عملات وشرارات مُعاد استخدامه في الذاكرة للحظة البيع (صفر تخصيص أثناء اللعب وبدون مصابيح)
+  const saleCoinGeo = trackGeo(new THREE.CylinderGeometry(0.065, 0.065, 0.022, 8));
+  const saleSparkGeo = trackGeo(new THREE.OctahedronGeometry(0.055, 0));
+  const saleGoldMat = getBasic("#FFD166");
+  const saleAmberMat = getBasic("#FFB347");
+  const saleParticles: SaleParticleSlot[] = [];
+
+  for (let i = 0; i < 18; i++) {
+    const isCoin = i % 3 !== 0;
+    const pMesh = new THREE.Mesh(
+      isCoin ? saleCoinGeo : saleSparkGeo,
+      i % 2 === 0 ? saleGoldMat : saleAmberMat
+    );
+    pMesh.visible = false;
+    auctionItemGroup.add(pMesh);
+    saleParticles.push({
+      mesh: pMesh,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      spinX: 0,
+      spinY: 0,
+      baseScale: isCoin ? 1 : 0.9,
+    });
+  }
 
   auctionItemGroup.add(auctionItemMesh);
   stageGroup.add(auctionItemGroup);
@@ -1094,6 +1404,8 @@ export function buildSouqWorld(scene: THREE.Scene): SouqAnimatedRefs {
     moonLight,
     auctionItemGroup,
     auctionItemMesh,
+    generationModels,
+    saleParticles,
     auctionHaloMat,
     auctionHaloRing,
     auctionSeatPositions,

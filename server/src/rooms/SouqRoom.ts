@@ -715,6 +715,7 @@ export class SouqRoom extends Room<SouqState> {
 
     player.connected = false;
     if (this.state.phase === "market_break") this.updateMarketReadyCounts();
+    if (this.state.phase === "draft") this.checkAllDraftDone();
 
     try {
       if (consented) {
@@ -751,7 +752,13 @@ export class SouqRoom extends Room<SouqState> {
         this.removeDummyBot();
       } else {
         if (wasHost) realPlayers[0].isHost = true;
-        if (this.state.phase === "market_break") this.updateMarketReadyCounts();
+        if (this.state.phase === "market_break") {
+          this.updateMarketReadyCounts();
+          if (this.state.marketTotalHumans > 0 && this.state.marketReadyCount >= this.state.marketTotalHumans) {
+            this.advancePhase();
+          }
+        }
+        if (this.state.phase === "draft") this.checkAllDraftDone();
       }
     }
   }
@@ -1149,7 +1156,7 @@ export class SouqRoom extends Room<SouqState> {
     }
 
     this.eventTimer = setTimeout(() => {
-      if (ev.vaultPhase === "hide") {
+      if (this.activeEvent === ev && ev.stage === "playing" && ev.vaultPhase === "hide") {
         this.handleEventAction(ev.vaultHiderId, "vault_hide", Math.floor(Math.random() * 3));
       }
     }, stepMs);
@@ -1189,7 +1196,7 @@ export class SouqRoom extends Room<SouqState> {
         }
 
         this.eventTimer = setTimeout(() => {
-          if (ev.vaultPhase === "guess") {
+          if (this.activeEvent === ev && ev.stage === "playing" && ev.vaultPhase === "guess") {
             this.handleEventAction(ev.vaultGuesserId, "vault_guess", Math.floor(Math.random() * 3));
           }
         }, stepMs);

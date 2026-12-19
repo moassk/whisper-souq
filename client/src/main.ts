@@ -1,4 +1,5 @@
 import "./styles/main.css";
+import { SoundManager } from "./audio/SoundManager";
 import { TRANSLATIONS, Lang, PHASE_NAMES } from "./i18n/translations";
 import {
   CardRevealInfo,
@@ -80,6 +81,14 @@ class WhisperSouqApp {
   private eventState: EventStateInfo | null = null;
   private selectedBetTargetId = "";
   private scaleRafId: number | null = null;
+  private sound = new SoundManager();
+  private lastAuctionBidSound = 0;
+  private lastAuctionExtSound = 0;
+  private lastUrgentSec = -1;
+  private lastScaleTickBucket = -1;
+  private lastReversePriceSound = -1;
+  private lastVaultPhaseSound = "";
+  private gameOverSoundPlayed = false;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -125,6 +134,24 @@ class WhisperSouqApp {
       if (snap.lot?.goodId && snap.lot.goodId !== prevLotId) {
         this.sellingSecret = null;
         this.auctionToast = "";
+        this.lastAuctionBidSound = snap.lot.highBid;
+        this.lastAuctionExtSound = snap.lot.extensionsUsed;
+        this.lastUrgentSec = -1;
+      } else if (snap.phase === "auction" && snap.lot) {
+        if (snap.lot.highBid > this.lastAuctionBidSound) {
+          this.sound.playBid(snap.lot.highBid);
+          this.lastAuctionBidSound = snap.lot.highBid;
+        }
+        if (snap.lot.extensionsUsed > this.lastAuctionExtSound) {
+          this.sound.playUrgentTick();
+          this.lastAuctionExtSound = snap.lot.extensionsUsed;
+        }
+      }
+      if (snap.phase === "game_over" && !this.gameOverSoundPlayed) {
+        this.gameOverSoundPlayed = true;
+        this.sound.playGameOver();
+      } else if (snap.phase !== "game_over") {
+        this.gameOverSoundPlayed = false;
       }
 
       document.body.classList.toggle("phase-auction", snap.phase === "auction");
@@ -160,6 +187,11 @@ class WhisperSouqApp {
 
     this.network.onLotResult((r) => {
       this.lastLotResult = r;
+      this.sound.playGavel();
+      if (r.buyerId && r.price > 0) {
+        const isProfit = r.profitLoss >= 0;
+        setTimeout(() => this.sound.playReveal(isProfit), 260);
+      }
       if (this.lotResultTimer !== null) clearTimeout(this.lotResultTimer);
       this.lotResultTimer = setTimeout(() => {
         this.lastLotResult = null;
@@ -192,18 +224,49 @@ class WhisperSouqApp {
 
     this.network.onEventState((ev) => {
       const prevStage = this.eventState?.stage;
+      const prevVaultPhase = this.eventState?.vaultPhase;
+      const prevReversePrice = this.eventState?.reversePrice;
       this.eventState = ev.active ? ev : null;
       if (!this.eventState) {
         this.stopScaleTicker();
         this.selectedBetTargetId = "";
-      } else if (this.eventState.stage === "betting" && prevStage !== "betting") {
-        const snap = this.snapshot;
-        const myId = snap?.mySessionId || "";
-        const contestants = this.eventState.contestants ?? [];
-        if (this.eventState.mode === "1v1" && contestants.includes(myId)) {
-          this.selectedBetTargetId = myId;
-        } else {
-          this.selectedBetTargetId = contestants[0] || myId;
+        this.lastScaleTickBucket = -1;
+        this.lastReversePriceSound = -1;
+        this.lastVaultPhaseSound = "";
+      } else {
+        if (this.eventState.stage === "betting" && prevStage !== "betting") {
+          const snap = this.snapshot;
+          const myId = snap?.mySessionId || "";
+          const contestants = this.eventState.contestants ?? [];
+          if (this.eventState.mode === "1v1" && contestants.includes(myId)) {
+            this.selectedBetTargetId = myId;
+          } else {
+            this.selectedBetTargetId = contestants[0] || myId;
+          }
+          this.sound.playEventStart();
+        }
+        if (this.eventState.eventId === "liars_vault" && this.eventState.stage === "playing") {
+          const vp = this.eventState.vaultPhase || "";
+          if (vp === "reveal" && prevVaultPhase !== "reveal" && this.lastVaultPhaseSound !== `rev_${this.eventState.vaultRound}`) {
+            this.lastVaultPhaseSound = `rev_${this.eventState.vaultRound}`;
+            this.sound.playVaultBox(Boolean(this.eventState.vaultLastHit));
+          }
+        }
+        if (this.eventState.eventId === "reverse_auction" && this.eventState.stage === "playing") {
+          const rp = this.eventState.reversePrice ?? -1;
+          if (prevReversePrice !== undefined && rp < prevReversePrice && rp !== this.lastReversePriceSound) {
+            this.lastReversePriceSound = rp;
+            this.sound.playReverseDrop();
+          }
+        }
+        if (this.eventState.stage === "result" && prevStage !== "result") {
+          const myId = this.snapshot?.mySessionId || "";
+          if (this.eventState.eventId === "reverse_auction" && this.eventState.winnerId) {
+            this.sound.playReverseSnatch();
+          } else {
+            const won = Boolean(this.eventState.winnerId && this.eventState.winnerId === myId);
+            this.sound.playEventResult(won);
+          }
         }
       }
       this.renderEventPanel();
@@ -236,6 +299,19 @@ class WhisperSouqApp {
     this.engine?.setQuality(next);
     const btn = document.getElementById("hudQualityBtn");
     if (btn) btn.textContent = `⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}`;
+  }
+
+  private getSoundButtonLabel(): string {
+    return this.sound.isMuted() ? `🔇 ${this.t.soundOffLabel}` : `🔊 ${this.t.soundOnLabel}`;
+  }
+
+  private toggleSound(): void {
+    this.sound.toggleMute();
+    const label = this.getSoundButtonLabel();
+    const topBtn = document.getElementById("soundToggleBtn");
+    if (topBtn) topBtn.textContent = label;
+    const hudBtn = document.getElementById("hudSoundBtn");
+    if (hudBtn) hudBtn.textContent = label;
   }
 
   private getBotButtonLabel(snap: SyncedRoomSnapshot): string {
@@ -434,7 +510,10 @@ class WhisperSouqApp {
     const topBarHtml = `
       <div class="top-bar">
         <span class="oasis-badge">🏮 ${this.t.milestoneTag}</span>
-        <button id="langToggleBtn" class="lang-btn" type="button">${this.t.langToggle}</button>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button id="soundToggleBtn" class="lang-btn" type="button">${this.getSoundButtonLabel()}</button>
+          <button id="langToggleBtn" class="lang-btn" type="button">${this.t.langToggle}</button>
+        </div>
       </div>
     `;
 
@@ -618,6 +697,7 @@ class WhisperSouqApp {
 
             <div class="hud-cluster">
               <span id="hudStats" class="hud-pill hud-stats">60 FPS | 0.0, 0.0</span>
+              <button id="hudSoundBtn" class="hud-btn" type="button">${this.getSoundButtonLabel()}</button>
               <button id="hudQualityBtn" class="hud-btn" type="button">⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}</button>
               <button id="hudLangBtn" class="hud-btn" type="button">${this.t.langToggle}</button>
               ${
@@ -643,12 +723,16 @@ class WhisperSouqApp {
       </div>
     `;
 
+    document.getElementById("hudSoundBtn")?.addEventListener("click", () => this.toggleSound());
     document.getElementById("hudQualityBtn")?.addEventListener("click", () => this.cycleQuality());
     document.getElementById("hudLangBtn")?.addEventListener("click", () => this.toggleLanguage());
     document.getElementById("hudBotBtn")?.addEventListener("click", () => this.network.toggleDummyBot());
     document.getElementById("hudBackToLobbyBtn")?.addEventListener("click", () => this.network.returnToLobby());
     document.getElementById("hudLeaveBtn")?.addEventListener("click", () => void this.handleLeaveRoom());
-    document.getElementById("hudSkipBtn")?.addEventListener("click", () => this.network.skipPhase());
+    document.getElementById("hudSkipBtn")?.addEventListener("click", () => {
+      this.sound.playClick();
+      this.network.skipPhase();
+    });
 
     document.getElementById("draftPanel")?.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-pick-draft]");
@@ -667,6 +751,7 @@ class WhisperSouqApp {
       }
       const cardBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-use-card]");
       if (cardBtn && !cardBtn.disabled) {
+        this.sound.playCard();
         this.network.useCard(cardBtn.dataset.useCard as MyMarketState["cards"][number]);
       }
     });
@@ -679,11 +764,13 @@ class WhisperSouqApp {
     document.getElementById("marketPanel")?.addEventListener("click", (e) => {
       const sellBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-sell-item]");
       if (sellBtn && !sellBtn.disabled) {
+        this.sound.playCoinSale();
         this.network.sellItem(sellBtn.dataset.sellItem || "");
         return;
       }
       const buyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-buy-card]");
       if (buyBtn && !buyBtn.disabled) {
+        this.sound.playCard();
         this.network.buyCard(buyBtn.dataset.buyCard as MyMarketState["cards"][number]);
         return;
       }
@@ -691,10 +778,12 @@ class WhisperSouqApp {
       if (useBtn && !useBtn.disabled) {
         const cardId = useBtn.dataset.marketUseCard as MyMarketState["cards"][number];
         const targetGoodId = useBtn.dataset.targetGood || undefined;
+        this.sound.playCard();
         this.network.useCard(cardId, targetGoodId);
         return;
       }
       if ((e.target as HTMLElement).closest("#marketReadyBtn")) {
+        this.sound.playClick();
         this.network.toggleMarketReady();
       }
     });
@@ -717,12 +806,14 @@ class WhisperSouqApp {
       if (betBtn && !betBtn.disabled) {
         const amt = Number(betBtn.dataset.betAmount);
         if (this.selectedBetTargetId && Number.isFinite(amt)) {
+          this.sound.playBet();
           this.network.sendEventBet(this.selectedBetTargetId, amt);
         }
         return;
       }
       const lockBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-scale-lock]");
       if (lockBtn && !lockBtn.disabled) {
+        this.sound.playClick();
         this.network.sendEventAction("scale_lock");
         return;
       }
@@ -730,6 +821,7 @@ class WhisperSouqApp {
       if (vaultBtn && !vaultBtn.disabled) {
         const mode = vaultBtn.dataset.vaultMode || "";
         const box = Number(vaultBtn.dataset.vaultBox);
+        this.sound.playVaultBox();
         this.network.sendEventAction(mode, box);
         return;
       }
@@ -808,6 +900,9 @@ class WhisperSouqApp {
     const qBtn = document.getElementById("hudQualityBtn");
     if (qBtn) qBtn.textContent = `⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}`;
 
+    const sBtn = document.getElementById("hudSoundBtn");
+    if (sBtn) sBtn.textContent = this.getSoundButtonLabel();
+
     const langBtn = document.getElementById("hudLangBtn");
     if (langBtn) langBtn.textContent = this.t.langToggle;
 
@@ -862,6 +957,10 @@ class WhisperSouqApp {
     const text = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
     if (el.textContent !== text) el.textContent = text;
     el.classList.toggle("urgent", sec <= 5);
+    if (snap.phase === "auction" && sec <= 3 && sec > 0 && sec !== this.lastUrgentSec) {
+      this.lastUrgentSec = sec;
+      this.sound.playUrgentTick();
+    }
   }
 
   private renderDraftPanel(): void {
@@ -1255,6 +1354,11 @@ class WhisperSouqApp {
       if (val <= 50) {
         el.textContent = String(val);
         el.classList.remove("hidden-num");
+        const bucket = Math.floor(val / 10);
+        if (bucket !== this.lastScaleTickBucket && val > 0) {
+          this.lastScaleTickBucket = bucket;
+          this.sound.playScaleTick(val);
+        }
       } else {
         el.textContent = this.t.eventScaleHidden;
         el.classList.add("hidden-num");
@@ -1463,6 +1567,7 @@ class WhisperSouqApp {
   }
 
   private bindHomeEvents(): void {
+    document.getElementById("soundToggleBtn")?.addEventListener("click", () => this.toggleSound());
     document.getElementById("langToggleBtn")?.addEventListener("click", () => this.toggleLanguage());
 
     const nameInput = document.getElementById("playerNameInput") as HTMLInputElement | null;
@@ -1486,6 +1591,7 @@ class WhisperSouqApp {
   }
 
   private bindLobbyEvents(roomCode: string, inviteUrl: string): void {
+    document.getElementById("soundToggleBtn")?.addEventListener("click", () => this.toggleSound());
     document.getElementById("langToggleBtn")?.addEventListener("click", () => this.toggleLanguage());
     document.getElementById("copyCodeBtn")?.addEventListener("click", () => void this.copyToClipboard(roomCode, "code"));
     document.getElementById("copyLinkBtn")?.addEventListener("click", () => void this.copyToClipboard(inviteUrl, "link"));

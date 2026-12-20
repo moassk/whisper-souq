@@ -155,7 +155,7 @@ export const TRANSLATIONS = {
     eventVaultBox: "صندوق",
     eventReversePriceLabel: "السعر الحالي:",
     eventReverseBuyBtn: "أشتري!",
-    eventReverseHint: "ينزل السعر 50 كل ثانية — أول من يضغط يفوز بالقطعة النادرة!",
+    eventReverseHint: "ينزل السعر 100 كل ثانية — أول من يضغط يفوز بالقطعة النادرة!",
     eventResultTitle: "نتيجة الفعالية",
     eventYourPayout: "ربحت من الرهان",
     // How to Play guide
@@ -329,7 +329,7 @@ export const TRANSLATIONS = {
     eventVaultBox: "Box",
     eventReversePriceLabel: "Current price:",
     eventReverseBuyBtn: "Buy!",
-    eventReverseHint: "Price drops by 50 every second — first click wins the rare item!",
+    eventReverseHint: "Price drops by 100 every second — first click wins the rare item!",
     eventResultTitle: "Event Result",
     eventYourPayout: "Bet payout",
     // How to Play guide

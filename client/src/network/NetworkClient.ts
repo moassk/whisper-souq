@@ -171,6 +171,7 @@ export interface EventStateInfo {
   contestants?: string[];
   bets?: Record<string, { targetId: string; amount: number }>;
   scaleStartedAt?: number;
+  scaleElapsedMs?: number;
   scaleDurationMs?: number;
   scaleLockedIds?: string[];
   scaleLocks?: Record<string, number>;

@@ -9,12 +9,23 @@ export class SoundManager {
   private masterGain: GainNode | null = null;
   private muted: boolean;
   private unlockBound: () => void;
+  private visibilityBound: () => void;
 
   constructor() {
     this.muted = localStorage.getItem(MUTE_STORAGE_KEY) === "1";
-    this.unlockBound = () => this.unlock();
-    window.addEventListener("pointerdown", this.unlockBound, { once: true, passive: true });
-    window.addEventListener("keydown", this.unlockBound, { once: true, passive: true });
+    this.unlockBound = () => {
+      if (!this.ctx || this.ctx.state === "suspended") {
+        this.unlock();
+      }
+    };
+    this.visibilityBound = () => {
+      if (document.visibilityState === "visible" && this.ctx && this.ctx.state === "suspended") {
+        this.unlock();
+      }
+    };
+    window.addEventListener("pointerdown", this.unlockBound, { passive: true });
+    window.addEventListener("keydown", this.unlockBound, { passive: true });
+    document.addEventListener("visibilitychange", this.visibilityBound);
   }
 
   public isMuted(): boolean {
@@ -195,6 +206,7 @@ export class SoundManager {
   public dispose(): void {
     window.removeEventListener("pointerdown", this.unlockBound);
     window.removeEventListener("keydown", this.unlockBound);
+    document.removeEventListener("visibilitychange", this.visibilityBound);
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

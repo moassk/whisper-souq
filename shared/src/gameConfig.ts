@@ -86,8 +86,8 @@ export const RANDOM_EVENTS_META: Record<RandomEventId, RandomEventMeta> = {
     icon: "📉",
     nameAr: "المزاد المقلوب",
     nameEn: "Reverse Auction",
-    descAr: "يبدأ السعر من 1800 وينزل 50 كل ثانية! أول تاجر يضغط «أشتري!» يفوز بها.",
-    descEn: "Starts at 1800 and drops 50 every second! First merchant to Buy! wins it.",
+    descAr: "يبدأ السعر من 2200 وينزل 100 كل ثانية! أول تاجر يضغط «أشتري!» يفوز بها.",
+    descEn: "Starts at 2200 and drops 100 every second! First merchant to Buy! wins it.",
   },
 };
 
@@ -300,9 +300,9 @@ export const GAME_CONFIG = {
     liarsVaultMaxRounds: 3,
     liarsVaultWinsNeeded: 2,
     liarsVaultRevealMs: 1500,
-    reverseAuctionStartPrice: 1800,
-    reverseAuctionMinPrice: 50,
-    reverseAuctionStep: 50,
+    reverseAuctionStartPrice: 2200,
+    reverseAuctionMinPrice: 200,
+    reverseAuctionStep: 100,
     reverseAuctionTickMs: 1000,
     reverseAuctionDurationSec: 20,
     resultDurationMs: 3600,
@@ -502,7 +502,7 @@ export function computeItemValue(input: ItemValuationInput): number {
   const decay = input.trait1 === "sturdy_pack" ? 0 : Math.max(caps.perishableItemCap, roundTo50(input.accumulatedDecay));
   const rawTotal = roundTo50(base + cappedPos + neg + decay);
 
-  if (effCondition === "cursed") {
+  if (effCondition === "cursed" && !input.isMarketSale) {
     return Math.max(caps.minCursedLiquidationValue, Math.min(caps.maxItemFinalValue, rawTotal));
   }
   return Math.max(caps.minSaleValue, Math.min(caps.maxItemFinalValue, rawTotal));

@@ -326,6 +326,7 @@ export class SouqRoom extends Room<SouqState> {
   private inspectionDeals: InspectionDeal[] = [];
   private lastLotResult: Record<string, unknown> | null = null;
   private lotTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+  private quickGavelUsedOnLot = false;
 
   private phaseTimer: ReturnType<typeof setTimeout> | null = null;
   private goodSeq = 1;
@@ -480,10 +481,14 @@ export class SouqRoom extends Room<SouqState> {
             if (this.state.auctionHighBidderId === client.sessionId) {
               this.state.auctionHighBid = 0;
               this.state.auctionHighBidderId = "";
+              if (this.state.phaseEndsAt - Date.now() < AUCTION_EXTEND_MS) {
+                this.scheduleLotEnd(AUCTION_EXTEND_MS);
+              }
               consumed = true;
             }
           } else if (cardId === "quick_gavel") {
-            if (this.state.phaseEndsAt - Date.now() > 3000) {
+            if (!this.quickGavelUsedOnLot && this.state.phaseEndsAt - Date.now() > 3000) {
+              this.quickGavelUsedOnLot = true;
               this.scheduleLotEnd(3000);
               consumed = true;
             }
@@ -740,9 +745,14 @@ export class SouqRoom extends Room<SouqState> {
       if (this.state.phase === "draft") {
         client.send("my_draft_options", this.draftOptions.get(client.sessionId) ?? []);
       }
-      if (this.state.phase === "market_break") {
+      if (this.state.phase !== "lobby") {
         this.sendPlayerMarketState(client);
+      }
+      if (this.state.phase === "market_break") {
         this.updateMarketReadyCounts();
+      }
+      if (this.state.phase === "game_over") {
+        client.send("game_over_summary", { standings: this.computeStandings() });
       }
       if (this.state.phase === "event") {
         this.sendEventStateToClient(client);
@@ -1081,7 +1091,7 @@ export class SouqRoom extends Room<SouqState> {
       reversePrice: GAME_CONFIG.events.reverseAuctionStartPrice,
       reverseCatalogId: reverseCat.id,
       reverseBuyerId: "",
-      reverseBotBuyAtPrice: roundTo50(950 + Math.random() * 350),
+      reverseBotBuyAtPrice: roundTo50(1000 + Math.random() * 450),
       winnerId: "",
       summaryAr: "",
       summaryEn: "",
@@ -1328,17 +1338,17 @@ export class SouqRoom extends Room<SouqState> {
       ev.reverseBuyerId = sessionId;
 
       const cat = GOODS_CATALOG.find((g) => g.id === ev.reverseCatalogId) ?? GOODS_CATALOG[0];
-      const basePrice = roundTo50(Math.max(cat.minPrice, Math.min(cat.maxPrice, 1800)));
+      const basePrice = randomPriceInBand(Math.max(cat.minPrice, 1450), Math.min(cat.maxPrice, 1800));
       const inv = this.playerInventory.get(sessionId) ?? [];
       inv.push({
         id: `rev_${this.state.round}_${this.goodSeq++}`,
         catalogId: cat.id,
         generation: cat.generation,
         basePrice,
-        condition: "treasure",
+        condition: "normal",
         trait1: "steady_demand",
         trait2: "plain_item",
-        realPrice: computeRealPrice(basePrice, "treasure"),
+        realPrice: computeRealPrice(basePrice, "normal"),
         boughtRound: this.state.round,
         boughtPrice: ev.reversePrice,
         purified: false,
@@ -1457,6 +1467,10 @@ export class SouqRoom extends Room<SouqState> {
       contestants: ev.contestants,
       bets: betsObj,
       scaleStartedAt: ev.scaleStartedAt,
+      scaleElapsedMs:
+        ev.stage === "playing" && ev.eventId === "sensitive_scale" && ev.scaleStartedAt > 0
+          ? Math.max(0, Date.now() - ev.scaleStartedAt)
+          : 0,
       scaleDurationMs: ev.scaleDurationMs,
       scaleLockedIds: Array.from(ev.scaleLocks.keys()),
       scaleLocks: locksObj,
@@ -1564,6 +1578,7 @@ export class SouqRoom extends Room<SouqState> {
     s.auctionHighBid = 0;
     s.auctionHighBidderId = "";
     s.auctionExtensionsUsed = 0;
+    this.quickGavelUsedOnLot = false;
   }
 
   private placeSellerOnStage(sellerId: string): void {
@@ -1617,6 +1632,7 @@ export class SouqRoom extends Room<SouqState> {
   private startLot(index: number): void {
     this.clearPhaseTimer();
     this.armedDiscountByPlayer.clear();
+    this.quickGavelUsedOnLot = false;
     let nextIdx = index;
     while (nextIdx < this.auctionLots.length && !this.state.players.has(this.auctionLots[nextIdx].sellerId)) {
       nextIdx++;
@@ -1670,6 +1686,7 @@ export class SouqRoom extends Room<SouqState> {
       let paidPrice = 0;
       let discountUsed = 0;
       let immediateDelta = 0;
+      let estimatedSaleValue = lot.good.realPrice;
 
       if (buyer && price > 0) {
         if (this.armedDiscountByPlayer.has(buyer.sessionId)) {
@@ -1690,7 +1707,7 @@ export class SouqRoom extends Room<SouqState> {
         }
 
         const inv = this.playerInventory.get(buyer.sessionId) ?? [];
-        inv.push({
+        const purchasedItem: InventoryItem = {
           ...lot.good,
           boughtRound: this.state.round,
           boughtPrice: paidPrice,
@@ -1698,14 +1715,16 @@ export class SouqRoom extends Room<SouqState> {
           sealedBonus: 0,
           accumulatedYield: 0,
           accumulatedDecay: 0,
-        });
+        };
+        inv.push(purchasedItem);
+        estimatedSaleValue = this.evaluateInventoryItem(purchasedItem, inv, true);
         this.playerInventory.set(buyer.sessionId, inv);
         this.soldLots.push({ ...lot, buyerId: buyer.sessionId, price, paidPrice });
       }
 
       const profitLoss =
         buyer && price > 0
-          ? roundTo50(lot.good.realPrice - paidPrice + immediateDelta)
+          ? roundTo50(estimatedSaleValue - paidPrice + immediateDelta)
           : 0;
 
       const result = {
@@ -1747,12 +1766,12 @@ export class SouqRoom extends Room<SouqState> {
     const amount = roundTo50(rawAmount);
     if (bidderId === s.auctionSellerId || bidderId === s.auctionHighBidderId) return;
 
+    const openingBid = Math.max(GAME_CONFIG.auctionMinBidIncrement, roundTo50(s.auctionBasePrice * 0.5));
     const minBid =
       s.auctionHighBid === 0
-        ? Math.max(GAME_CONFIG.auctionMinBidIncrement, roundTo50(s.auctionBasePrice * 0.5))
+        ? openingBid
         : s.auctionHighBid + GAME_CONFIG.auctionMinBidIncrement;
-    const validFirstBid = s.auctionHighBid === 0 && amount >= GAME_CONFIG.auctionMinBidIncrement;
-    if (!validFirstBid && amount < minBid) return;
+    if (amount < minBid) return;
     if (amount > bidder.coins) return;
 
     s.auctionHighBid = amount;
@@ -1760,6 +1779,7 @@ export class SouqRoom extends Room<SouqState> {
 
     // تمديد +3 ثوانٍ عند المزايدة في آخر 3 ثوانٍ (حد أقصى 5 تمديدات)
     if (
+      !this.quickGavelUsedOnLot &&
       s.phaseEndsAt - Date.now() <= AUCTION_EXTEND_MS &&
       s.auctionExtensionsUsed < GAME_CONFIG.phaseDurations.auctionMaxExtensions
     ) {
@@ -1774,8 +1794,9 @@ export class SouqRoom extends Room<SouqState> {
     if (Math.random() > 0.04) return;
 
     const targetMax = roundTo50(this.state.auctionBasePrice * (0.85 + Math.random() * 0.3));
+    const openingBid = Math.max(GAME_CONFIG.auctionMinBidIncrement, roundTo50(this.state.auctionBasePrice * 0.5));
     const inc = Math.random() < 0.7 ? 50 : 100;
-    const next = roundTo50(this.state.auctionHighBid + inc);
+    const next = this.state.auctionHighBid === 0 ? openingBid : roundTo50(this.state.auctionHighBid + inc);
     if (next <= targetMax && next <= bot.coins) {
       this.tryBid(bot.sessionId, next);
     }

@@ -77,10 +77,14 @@ class WhisperSouqApp {
     },
   };
   private spyReport: SpyReportInfo | null = null;
+  private selectedSpyTargetId = "";
+  private discountArmedLotId = "";
+  private quickGavelUsedLotId = "";
   private standings: StandingsRow[] = [];
   private eventState: EventStateInfo | null = null;
   private selectedBetTargetId = "";
   private scaleRafId: number | null = null;
+  private scaleLocalStartPerfMs = 0;
   private sound = new SoundManager();
   private lastAuctionBidSound = 0;
   private lastAuctionExtSound = 0;
@@ -131,6 +135,7 @@ class WhisperSouqApp {
         }
         if (snap.phase !== "event") {
           this.stopScaleTicker();
+          this.scaleLocalStartPerfMs = 0;
           this.eventState = null;
           this.selectedBetTargetId = "";
         }
@@ -138,14 +143,16 @@ class WhisperSouqApp {
       if (snap.lot?.goodId && snap.lot.goodId !== prevLotId) {
         this.sellingSecret = null;
         this.auctionToast = "";
+        this.discountArmedLotId = "";
+        this.quickGavelUsedLotId = "";
         this.lastAuctionBidSound = snap.lot.highBid;
         this.lastAuctionExtSound = snap.lot.extensionsUsed;
         this.lastUrgentSec = -1;
       } else if (snap.phase === "auction" && snap.lot) {
         if (snap.lot.highBid > this.lastAuctionBidSound) {
           this.sound.playBid(snap.lot.highBid);
-          this.lastAuctionBidSound = snap.lot.highBid;
         }
+        this.lastAuctionBidSound = snap.lot.highBid;
         if (snap.lot.extensionsUsed > this.lastAuctionExtSound) {
           this.sound.playUrgentTick();
           this.lastAuctionExtSound = snap.lot.extensionsUsed;
@@ -182,6 +189,9 @@ class WhisperSouqApp {
       if (info.goodId) {
         const prev = this.cardReveals.get(info.goodId) ?? {};
         this.cardReveals.set(info.goodId, { ...prev, ...info });
+      }
+      if (info.cardId === "auction_discount" && this.snapshot?.lot?.goodId) {
+        this.discountArmedLotId = this.snapshot.lot.goodId;
       }
       if (info.messageAr || info.messageEn) {
         this.auctionToast = this.lang === "ar" ? info.messageAr || "" : info.messageEn || "";
@@ -238,11 +248,21 @@ class WhisperSouqApp {
       this.eventState = ev.active ? ev : null;
       if (!this.eventState) {
         this.stopScaleTicker();
+        this.scaleLocalStartPerfMs = 0;
         this.selectedBetTargetId = "";
         this.lastScaleTickBucket = -1;
         this.lastReversePriceSound = -1;
         this.lastVaultPhaseSound = "";
       } else {
+        if (
+          this.eventState.eventId === "sensitive_scale" &&
+          this.eventState.stage === "playing" &&
+          (prevStage !== "playing" || this.scaleLocalStartPerfMs === 0)
+        ) {
+          this.scaleLocalStartPerfMs = performance.now() - (this.eventState.scaleElapsedMs ?? 0);
+        } else if (this.eventState.eventId !== "sensitive_scale" || this.eventState.stage !== "playing") {
+          this.scaleLocalStartPerfMs = 0;
+        }
         if (this.eventState.stage === "betting" && prevStage !== "betting") {
           const snap = this.snapshot;
           const myId = snap?.mySessionId || "";
@@ -570,6 +590,7 @@ class WhisperSouqApp {
     this.standings = [];
     this.eventState = null;
     this.selectedBetTargetId = "";
+    this.scaleLocalStartPerfMs = 0;
     this.stopScaleTicker();
     if (this.engine) {
       this.engine.dispose();
@@ -820,12 +841,8 @@ class WhisperSouqApp {
               <button id="hudSoundBtn" class="hud-btn" type="button">${this.getSoundButtonLabel()}</button>
               <button id="hudQualityBtn" class="hud-btn" type="button">⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}</button>
               <button id="hudLangBtn" class="hud-btn" type="button">${this.t.langToggle}</button>
-              ${
-                isHost
-                  ? `<button id="hudBotBtn" class="hud-btn" type="button">${this.getBotButtonLabel(snap)}</button>
-                     <button id="hudBackToLobbyBtn" class="hud-btn" type="button">↩️ ${this.t.backToLobbyBtn}</button>`
-                  : ""
-              }
+              <button id="hudBotBtn" class="hud-btn" type="button" ${isHost ? "" : "hidden"}>${this.getBotButtonLabel(snap)}</button>
+              <button id="hudBackToLobbyBtn" class="hud-btn" type="button" ${isHost ? "" : "hidden"}>↩️ ${this.t.backToLobbyBtn}</button>
               <button id="hudLeaveBtn" class="hud-btn danger" type="button">${this.t.leaveRoomBtn}</button>
             </div>
           </div>
@@ -875,8 +892,12 @@ class WhisperSouqApp {
       }
       const cardBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-use-card]");
       if (cardBtn && !cardBtn.disabled) {
+        const cardId = cardBtn.dataset.useCard as MyMarketState["cards"][number];
+        if (cardId === "quick_gavel" && this.snapshot?.lot?.goodId) {
+          this.quickGavelUsedLotId = this.snapshot.lot.goodId;
+        }
         this.sound.playCard();
-        this.network.useCard(cardBtn.dataset.useCard as MyMarketState["cards"][number]);
+        this.network.useCard(cardId);
       }
     });
 
@@ -902,13 +923,25 @@ class WhisperSouqApp {
       if (useBtn && !useBtn.disabled) {
         const cardId = useBtn.dataset.marketUseCard as MyMarketState["cards"][number];
         const targetGoodId = useBtn.dataset.targetGood || undefined;
+        let targetPlayerId: string | undefined;
+        if (cardId === "warehouse_spy") {
+          const selectEl = document.getElementById("spyTargetSelect") as HTMLSelectElement | null;
+          targetPlayerId = selectEl?.value || this.selectedSpyTargetId || undefined;
+        }
         this.sound.playCard();
-        this.network.useCard(cardId, targetGoodId);
+        this.network.useCard(cardId, targetGoodId, targetPlayerId);
         return;
       }
       if ((e.target as HTMLElement).closest("#marketReadyBtn")) {
         this.sound.playClick();
         this.network.toggleMarketReady();
+      }
+    });
+
+    document.getElementById("marketPanel")?.addEventListener("change", (e) => {
+      const target = e.target as HTMLSelectElement;
+      if (target && target.id === "spyTargetSelect") {
+        this.selectedSpyTargetId = target.value;
       }
     });
 
@@ -1055,11 +1088,18 @@ class WhisperSouqApp {
     const langBtn = document.getElementById("hudLangBtn");
     if (langBtn) langBtn.textContent = this.t.langToggle;
 
+    const isHost = Boolean(me?.isHost);
     const botBtn = document.getElementById("hudBotBtn");
-    if (botBtn) botBtn.textContent = this.getBotButtonLabel(snap);
+    if (botBtn) {
+      botBtn.textContent = this.getBotButtonLabel(snap);
+      botBtn.hidden = !isHost;
+    }
 
     const backBtn = document.getElementById("hudBackToLobbyBtn");
-    if (backBtn) backBtn.textContent = `↩️ ${this.t.backToLobbyBtn}`;
+    if (backBtn) {
+      backBtn.textContent = `↩️ ${this.t.backToLobbyBtn}`;
+      backBtn.hidden = !isHost;
+    }
 
     const leaveBtn = document.getElementById("hudLeaveBtn");
     if (leaveBtn) leaveBtn.textContent = this.t.leaveRoomBtn;
@@ -1180,15 +1220,42 @@ class WhisperSouqApp {
     const shownCond = secret?.condition ?? revealed?.condition;
     const shownTrait2 = secret?.trait2 ?? revealed?.trait2;
 
-    const bid50 = roundTo50(lot.highBid + 50);
-    const bid100 = roundTo50(lot.highBid + 100);
+    const openingBid = Math.max(GAME_CONFIG.auctionMinBidIncrement, roundTo50(lot.basePrice * 0.5));
+    const isOpening = lot.highBid === 0;
+    const bidPrimary = isOpening ? openingBid : roundTo50(lot.highBid + 50);
+    const bidSecondary = isOpening ? roundTo50(openingBid + 100) : roundTo50(lot.highBid + 100);
+    const bidPrimaryLabel = isOpening
+      ? `${this.lang === "ar" ? "فتح المزاد" : "Open"} → ${bidPrimary}`
+      : `+50 → ${bidPrimary}`;
+    const bidSecondaryLabel = isOpening
+      ? `${this.lang === "ar" ? "فتح" : "Open"} +100 → ${bidSecondary}`
+      : `+100 → ${bidSecondary}`;
     const canBid = !isSeller && !isLeading;
 
     const auctionCards = this.marketState.cards.filter(
       (c) => MARKET_CARDS_BY_ID[c]?.timing === "auction"
     );
+    const isCardAllowed = (c: MyMarketState["cards"][number]): boolean => {
+      switch (c) {
+        case "retreat_card":
+          return isLeading;
+        case "auction_discount":
+          return !isSeller && this.discountArmedLotId !== lot.goodId;
+        case "quick_gavel":
+          return snap.phaseEndsAt - Date.now() > 3000 && this.quickGavelUsedLotId !== lot.goodId;
+        case "secret_revealer":
+          return shownTrait2 === undefined;
+        case "master_appraiser":
+          return shownRealPrice === undefined || shownCond === undefined;
+        default:
+          return true;
+      }
+    };
     const cardBtns = auctionCards
-      .map((c) => `<button type="button" class="mini-card-btn" data-use-card="${c}">${this.cardName(c)}</button>`)
+      .map(
+        (c) =>
+          `<button type="button" class="mini-card-btn" data-use-card="${c}" ${isCardAllowed(c) ? "" : "disabled"}>${this.cardName(c)}</button>`
+      )
       .join("");
 
     panel.innerHTML = `
@@ -1213,8 +1280,8 @@ class WhisperSouqApp {
           <span class="auction-chip highlight">
             ${t.highBidLabel}: <b>${lot.highBid > 0 ? `${lot.highBid} ${t.coinsUnit} (${nameOf(lot.highBidderId)})` : t.noBidsYet}</b>
           </span>
-          <button type="button" class="bid-step-btn" data-bid="${bid50}" ${canBid && bid50 <= coins ? "" : "disabled"}>+50 → ${bid50}</button>
-          <button type="button" class="bid-step-btn" data-bid="${bid100}" ${canBid && bid100 <= coins ? "" : "disabled"}>+100 → ${bid100}</button>
+          <button type="button" class="bid-step-btn" data-bid="${bidPrimary}" ${canBid && bidPrimary <= coins ? "" : "disabled"}>${bidPrimaryLabel}</button>
+          <button type="button" class="bid-step-btn" data-bid="${bidSecondary}" ${canBid && bidSecondary <= coins ? "" : "disabled"}>${bidSecondaryLabel}</button>
           ${isSeller ? `<span class="auction-chip">${t.youAreSeller}</span>` : isLeading ? `<span class="auction-chip secret">✅ ${t.youLeading}</span>` : ""}
         </div>
         <div class="auction-cards-row">
@@ -1397,6 +1464,19 @@ class WhisperSouqApp {
     }).join("");
 
     const hasSpy = ms.cards.includes("warehouse_spy");
+    const rivals = snap.players.filter((p) => p.sessionId !== snap.mySessionId);
+    if (rivals.length > 0 && !rivals.some((r) => r.sessionId === this.selectedSpyTargetId)) {
+      this.selectedSpyTargetId = rivals[0].sessionId;
+    }
+    const spySelectHtml =
+      hasSpy && rivals.length > 1
+        ? `<select id="spyTargetSelect" class="mini-card-btn" style="padding:4px 6px">${rivals
+            .map(
+              (r) =>
+                `<option value="${r.sessionId}"${r.sessionId === this.selectedSpyTargetId ? " selected" : ""}>${this.escapeHtml(this.formatMerchantName(r.name, r.isBot))}</option>`
+            )
+            .join("")}</select>`
+        : "";
 
     panel.innerHTML = `
       <div class="market-header">
@@ -1419,7 +1499,7 @@ class WhisperSouqApp {
         <div class="market-box">
           <div class="market-box-title">🃏 ${t.cardsShopTitle} (${ms.cards.length}/${GAME_CONFIG.caps.maxCardsInHand})</div>
           <p class="cargo-hint">${t.cardsLimitHint}</p>
-          ${ms.cards.length > 0 ? `<div class="auction-cards-row" style="margin-bottom:8px">${ms.cards.map((c) => `<span class="auction-chip secret">${this.cardName(c)}</span>`).join("")}${hasSpy ? `<button type="button" class="mini-card-btn" data-market-use-card="warehouse_spy">🕵️ ${t.useCardBtn}</button>` : ""}</div>` : ""}
+          ${ms.cards.length > 0 ? `<div class="auction-cards-row" style="margin-bottom:8px">${ms.cards.map((c) => `<span class="auction-chip secret">${this.cardName(c)}</span>`).join("")}${spySelectHtml}${hasSpy ? `<button type="button" class="mini-card-btn" data-market-use-card="warehouse_spy" ${rivals.length > 0 ? "" : "disabled"}>🕵️ ${t.useCardBtn}</button>` : ""}</div>` : ""}
           <div class="cards-grid">${shopHtml}</div>
         </div>
       </div>
@@ -1509,9 +1589,11 @@ class WhisperSouqApp {
         this.scaleRafId = null;
         return;
       }
-      const started = ev.scaleStartedAt ?? 0;
+      if (this.scaleLocalStartPerfMs === 0) {
+        this.scaleLocalStartPerfMs = performance.now() - (ev.scaleElapsedMs ?? 0);
+      }
       const dur = ev.scaleDurationMs ?? GAME_CONFIG.events.sensitiveScaleClimbMs;
-      const val = Math.floor((Math.max(0, Date.now() - started) / dur) * 100);
+      const val = Math.floor((Math.max(0, performance.now() - this.scaleLocalStartPerfMs) / dur) * 100);
       if (val <= 50) {
         el.textContent = String(val);
         el.classList.remove("hidden-num");
@@ -1715,13 +1797,22 @@ class WhisperSouqApp {
     const price = ev.reversePrice ?? GAME_CONFIG.events.reverseAuctionStartPrice;
     const catName = ev.reverseCatalogId ? this.itemName(ev.reverseCatalogId) : "💎";
     const canBuy = coins >= price;
+    const existingPriceEl = document.getElementById("eventReversePrice");
+    const existingBuyBtn = document.getElementById("eventReverseBuyBtn") as HTMLButtonElement | null;
+    if (!panel.hidden && existingPriceEl && existingBuyBtn && panel.dataset.eventView === "reverse_playing") {
+      existingPriceEl.textContent = `🪙 ${price}`;
+      existingBuyBtn.textContent = `🛒 ${t.eventReverseBuyBtn} (${price})`;
+      existingBuyBtn.disabled = !canBuy;
+      return;
+    }
+    panel.dataset.eventView = "reverse_playing";
     panel.innerHTML = `
       ${headerHtml}
       <div style="font-size:1.25rem;font-weight:800;margin:6px 0">${catName}</div>
       <div class="cargo-hint">${t.eventReversePriceLabel}</div>
-      <div class="event-reverse-price">🪙 ${price}</div>
+      <div id="eventReversePrice" class="event-reverse-price">🪙 ${price}</div>
       <p class="cargo-hint">${t.eventReverseHint}</p>
-      <button type="button" class="event-cta-btn" data-reverse-buy="1" ${canBuy ? "" : "disabled"}>
+      <button id="eventReverseBuyBtn" type="button" class="event-cta-btn" data-reverse-buy="1" ${canBuy ? "" : "disabled"}>
         🛒 ${t.eventReverseBuyBtn} (${price})
       </button>
       ${betsListHtml ? `<div class="event-bet-list">${betsListHtml}</div>` : ""}

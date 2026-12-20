@@ -1,5 +1,11 @@
 import * as THREE from "three";
-import { GENERATION_META, GoodGeneration, SOUQ_LAYOUT, ZoneId } from "../../../shared/src";
+import {
+  GENERATION_META,
+  GoodGeneration,
+  SOUQ_LAYOUT,
+  ZoneId,
+  getGroundHeightAt,
+} from "../../../shared/src";
 import {
   MerchantAvatarRefs,
   QualityMode,
@@ -53,11 +59,28 @@ interface RemoteAvatarEntry {
 const FIXED_DT = 1 / 60;
 const MAX_FRAME_DT = 0.066;
 
+const WALK_PITCH_MIN = 0.24;
+const WALK_PITCH_MAX = 0.92;
+const WALK_DIST_MIN = 5.0;
+const WALK_DIST_MAX = 12.2;
+
+const AUCTION_PITCH_MIN = 0.2;
+const AUCTION_PITCH_MAX = 0.86;
+const AUCTION_DIST_MIN = 4.2;
+const AUCTION_DIST_MAX = 10.5;
+
+const CAM_WALL_MARGIN = 1.1;
+const CAM_MAX_Y = 8.6;
+
 function lerpAngle(a: number, b: number, t: number): number {
   let diff = b - a;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
   return a + diff * t;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
 }
 
 export class SouqEngine {
@@ -72,7 +95,7 @@ export class SouqEngine {
   private onTelemetry: (data: SouqTelemetry) => void;
   private onLocalMove?: (x: number, z: number, facingYaw: number, speed: number) => void;
   private quality: QualityMode;
-  private readonly fog = new THREE.FogExp2("#171836", 0.0115);
+  private readonly fog = new THREE.FogExp2("#151636", 0.0082);
   private mySessionId = "";
   private leaderIds = new Set<string>();
   private activeItemGeneration: GoodGeneration = "royal";
@@ -80,14 +103,16 @@ export class SouqEngine {
   private readonly saleAnimDuration = 1.3;
 
   private cameraYaw: number;
-  private cameraPitch = 0.56;
-  private cameraDistance = 10.5;
-  private targetCameraDistance = 10.5;
+  private cameraPitch = 0.54;
+  private cameraDistance = 9.6;
+  private targetCameraDistance = 9.6;
   private isDragging = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDist = 0;
 
-  // متغيرات معاد إعادة استخدامها لمنع تقطيع جامِع القمامة (GC)
+  // متغيرات معاد استخدامها لمنع تقطيع جامِع القمامة (GC)
   private readonly desiredCamPos = new THREE.Vector3();
   private readonly lookTarget = new THREE.Vector3();
   private readonly currentCamLook = new THREE.Vector3();
@@ -100,11 +125,11 @@ export class SouqEngine {
   private localVisualYaw = 0;
   private localVisualInited = false;
   private auctionCamYaw = 0;
-  private auctionCamPitch = 0.61;
-  private auctionCamDistance = 9.8;
-  private targetAuctionCamDistance = 9.8;
-  private readonly auctionCamPos = new THREE.Vector3(0, 5.8, 8.8);
-  private readonly auctionCamLook = new THREE.Vector3(0, 0.18, 0.72);
+  private auctionCamPitch = 0.54;
+  private auctionCamDistance = 8.6;
+  private targetAuctionCamDistance = 8.6;
+  private readonly auctionCamPos = new THREE.Vector3(0, 5.4, 8.2);
+  private readonly auctionCamLook = new THREE.Vector3(0, 0.28, 0.45);
 
   private rafId: number | null = null;
   private lastFrameTime = 0;
@@ -119,7 +144,7 @@ export class SouqEngine {
   private readonly handleResizeBound: () => void;
   private readonly handlePointerDownBound: (e: PointerEvent) => void;
   private readonly handlePointerMoveBound: (e: PointerEvent) => void;
-  private readonly handlePointerUpBound: () => void;
+  private readonly handlePointerUpBound: (e: PointerEvent) => void;
   private readonly handleWheelBound: (e: WheelEvent) => void;
   private readonly handleContextMenuBound: (e: MouseEvent) => void;
   private readonly handleVisibilityBound: () => void;
@@ -141,17 +166,19 @@ export class SouqEngine {
     this.renderer.setSize(width, height, false);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.BasicShadowMap;
-    // الظلال ثابتة لأن السوق ثابت، فنحسبها مرة واحدة فقط بدون إعادة رسم كل إطار
+    // الظلال ثابتة لأن عمارة السوق ثابتة، فنحسبها مرة واحدة فقط بدون إعادة رسم كل إطار
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
     this.renderer.domElement.className = "souq-canvas";
+    this.renderer.domElement.style.touchAction = "none";
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(54, width / height, 0.3, 110);
+    this.camera = new THREE.PerspectiveCamera(54, width / height, 0.3, 125);
 
-    this.animated = buildSouqWorld(this.scene);
+    this.animated = buildSouqWorld(this.scene, this.renderer);
 
     const spawn = SOUQ_LAYOUT.spawnPoints[options.seatIndex % SOUQ_LAYOUT.spawnPoints.length];
     this.cameraYaw = spawn.yaw;
@@ -168,9 +195,7 @@ export class SouqEngine {
     this.handleResizeBound = () => this.onResize();
     this.handlePointerDownBound = (e: PointerEvent) => this.onPointerDown(e);
     this.handlePointerMoveBound = (e: PointerEvent) => this.onPointerMove(e);
-    this.handlePointerUpBound = () => {
-      this.isDragging = false;
-    };
+    this.handlePointerUpBound = (e: PointerEvent) => this.onPointerUp(e);
     this.handleWheelBound = (e: WheelEvent) => this.onWheel(e);
     this.handleContextMenuBound = (e: MouseEvent) => e.preventDefault();
     this.handleVisibilityBound = () => {
@@ -245,12 +270,12 @@ export class SouqEngine {
     for (let i = 0; i < count; i++) {
       const slot = particles[i];
       const ang = (i / count) * Math.PI * 2 + (i % 2) * 0.18;
-      const radialSpeed = 0.82 + (i % 4) * 0.24;
-      slot.mesh.position.set(Math.cos(ang) * 0.12, 0.44, Math.sin(ang) * 0.12);
+      const radialSpeed = 0.88 + (i % 4) * 0.26;
+      slot.mesh.position.set(Math.cos(ang) * 0.14, 0.48, Math.sin(ang) * 0.14);
       slot.mesh.rotation.set(i * 0.5, i * 0.8, 0);
       slot.vx = Math.cos(ang) * radialSpeed;
       slot.vz = Math.sin(ang) * radialSpeed;
-      slot.vy = 2.0 + (i % 3) * 0.42;
+      slot.vy = 2.1 + (i % 3) * 0.44;
       slot.spinX = 5.2 + (i % 4) * 1.6;
       slot.spinY = 6.4 + (i % 3) * 1.9;
       slot.mesh.scale.setScalar(slot.baseScale);
@@ -370,6 +395,7 @@ export class SouqEngine {
       this.renderer.shadowMap.enabled = false;
       this.animated.moonLight.castShadow = false;
       this.animated.centerLight.visible = false;
+      this.animated.goldenDust.visible = false;
       for (let i = 0; i < this.animated.halos.length; i++) {
         this.animated.halos[i].visible = false;
       }
@@ -380,7 +406,8 @@ export class SouqEngine {
       this.renderer.shadowMap.type = THREE.BasicShadowMap;
       this.animated.moonLight.castShadow = true;
       resetShadowMap(512);
-      this.animated.centerLight.visible = false;
+      this.animated.centerLight.visible = true;
+      this.animated.goldenDust.visible = true;
       for (let i = 0; i < this.animated.halos.length; i++) {
         this.animated.halos[i].visible = true;
       }
@@ -393,6 +420,7 @@ export class SouqEngine {
       this.animated.moonLight.castShadow = true;
       resetShadowMap(1024);
       this.animated.centerLight.visible = true;
+      this.animated.goldenDust.visible = true;
       for (let i = 0; i < this.animated.halos.length; i++) {
         this.animated.halos[i].visible = true;
       }
@@ -405,17 +433,68 @@ export class SouqEngine {
     this.renderer.setSize(width, height, false);
   }
 
+  /**
+   * تقييد موقع الكاميرا وهدفها داخل حدود الواجهات الداخلية لمنع اختراق الجدران أو كشف خارج الماب
+   * مع تقريب سلس نحو الهدف على نفس خط الرؤية عند الاقتراب من السور.
+   */
+  private constrainCameraInsideWalls(): void {
+    const wallBound = SOUQ_LAYOUT.arenaHalfSize - CAM_WALL_MARGIN; // 14.4
+    const anchorBound = wallBound - 0.85; // 13.55
+
+    const safeTx = clamp(this.lookTarget.x, -anchorBound, anchorBound);
+    const safeTz = clamp(this.lookTarget.z, -anchorBound, anchorBound);
+
+    const dx = this.desiredCamPos.x - safeTx;
+    const dy = this.desiredCamPos.y - this.lookTarget.y;
+    const dz = this.desiredCamPos.z - safeTz;
+
+    let t = 1.0;
+    if (dx > 0.0001 && safeTx + dx > wallBound) {
+      t = Math.min(t, (wallBound - safeTx) / dx);
+    } else if (dx < -0.0001 && safeTx + dx < -wallBound) {
+      t = Math.min(t, (-wallBound - safeTx) / dx);
+    }
+
+    if (dz > 0.0001 && safeTz + dz > wallBound) {
+      t = Math.min(t, (wallBound - safeTz) / dz);
+    } else if (dz < -0.0001 && safeTz + dz < -wallBound) {
+      t = Math.min(t, (-wallBound - safeTz) / dz);
+    }
+
+    if (t < 1.0) {
+      this.desiredCamPos.x = safeTx + dx * t;
+      this.desiredCamPos.z = safeTz + dz * t;
+      // الحفاظ على ارتفاع مريح فوق الكتف عند التقريب قرب السور
+      this.desiredCamPos.y = this.lookTarget.y + dy * (0.46 + 0.54 * t);
+
+      const pull = 1.0 - t;
+      this.lookTarget.x += (safeTx - this.lookTarget.x) * pull;
+      this.lookTarget.z += (safeTz - this.lookTarget.z) * pull;
+    }
+
+    this.desiredCamPos.x = clamp(this.desiredCamPos.x, -wallBound, wallBound);
+    this.desiredCamPos.z = clamp(this.desiredCamPos.z, -wallBound, wallBound);
+
+    const minCamY = getGroundHeightAt(this.desiredCamPos.x, this.desiredCamPos.z) + 0.85;
+    this.desiredCamPos.y = clamp(this.desiredCamPos.y, minCamY, CAM_MAX_Y);
+  }
+
   private snapCameraToPlayer(): void {
     const p = this.movement.state;
-    const lookY = p.y + 1.25;
+    const lookY = p.y + 1.3;
     const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
-    this.camera.position.set(
+    this.desiredCamPos.set(
       p.x + Math.sin(this.cameraYaw) * horizDist,
       lookY + Math.sin(this.cameraPitch) * this.cameraDistance,
       p.z + Math.cos(this.cameraYaw) * horizDist
     );
-    this.camera.lookAt(p.x, lookY, p.z);
-    this.currentCamLook.set(p.x, lookY, p.z);
+    this.lookTarget.set(p.x, lookY, p.z);
+    this.constrainCameraInsideWalls();
+
+    this.camera.position.copy(this.desiredCamPos);
+    this.currentCamLook.copy(this.lookTarget);
+    this.camera.lookAt(this.currentCamLook);
+
     this.localVisualX = p.x;
     this.localVisualY = p.y;
     this.localVisualZ = p.z;
@@ -432,7 +511,6 @@ export class SouqEngine {
     this.elapsed += frameDt;
     this.accumulator += frameDt;
 
-    // خطوة فيزياء ثابتة 60Hz لتحسين نعومة الحركة مهما تغيرت الفريمات
     let steps = 0;
     while (this.accumulator >= FIXED_DT && steps < 4) {
       if (this.movement.isRotateLeftPressed()) {
@@ -450,7 +528,6 @@ export class SouqEngine {
     const localBlend = 1 - Math.exp(-8 * frameDt);
     const alpha = Math.min(1, this.accumulator / FIXED_DT);
 
-    // حساب موقع اللاعب المحلي (يتجه تلقائياً لمقعده أو منصة البائع أثناء المزاد)
     const p = this.movement.state;
     const renderX = p.prevX + (p.x - p.prevX) * alpha;
     const renderY = p.prevY + (p.y - p.prevY) * alpha;
@@ -472,7 +549,8 @@ export class SouqEngine {
         localTargetYaw = spot.yaw;
       } else {
         const seatIdx = this.auctionSeatMap.get(this.auctionState.mySessionId) ?? 0;
-        const seat = this.animated.auctionSeatPositions[seatIdx % this.animated.auctionSeatPositions.length];
+        const seat =
+          this.animated.auctionSeatPositions[seatIdx % this.animated.auctionSeatPositions.length];
         localTargetX = seat.x;
         localTargetY = seat.y + 0.08;
         localTargetZ = seat.z;
@@ -496,18 +574,20 @@ export class SouqEngine {
       this.localVisualX += (localTargetX - this.localVisualX) * (1 - Math.exp(-16 * frameDt));
       this.localVisualY += (localTargetY - this.localVisualY) * (1 - Math.exp(-16 * frameDt));
       this.localVisualZ += (localTargetZ - this.localVisualZ) * (1 - Math.exp(-16 * frameDt));
-      this.localVisualYaw = lerpAngle(this.localVisualYaw, localTargetYaw, 1 - Math.exp(-18 * frameDt));
+      this.localVisualYaw = lerpAngle(
+        this.localVisualYaw,
+        localTargetYaw,
+        1 - Math.exp(-18 * frameDt)
+      );
     }
 
     this.avatar.root.position.set(this.localVisualX, this.localVisualY, this.localVisualZ);
     this.avatar.root.rotation.y = this.localVisualYaw;
 
-    // إرسال حركة اللاعب المحلي للخادم فقط خارج مرحلة المزاد
     if (this.onLocalMove && !inAuction) {
       this.onLocalMove(p.x, p.z, p.facingYaw, p.speed);
     }
 
-    // حركة مشي لطيفة وتأرجح الأكمام وتنفس هادئ أثناء التوقف أو الجلوس في المزاد
     if (!inAuction && p.speed > 0.25) {
       this.walkCycle += frameDt * (p.speed * 1.9);
       const bob = Math.abs(Math.sin(this.walkCycle)) * 0.12;
@@ -529,19 +609,22 @@ export class SouqEngine {
       const armBreath = Math.sin(this.elapsed * 2.5) * 0.035;
       const targetArmX = (localSeated ? -0.35 : inAuction ? -0.25 : 0) + armBreath;
       const targetFootZ = localSeated ? 0.22 : 0.05;
-      this.avatar.body.position.y += (idleBreath + seatedDrop - this.avatar.body.position.y) * idleBlend;
+      this.avatar.body.position.y +=
+        (idleBreath + seatedDrop - this.avatar.body.position.y) * idleBlend;
       this.avatar.body.rotation.z += (idleSwayZ - this.avatar.body.rotation.z) * idleBlend;
       this.avatar.body.rotation.x += (idleSwayX - this.avatar.body.rotation.x) * idleBlend;
-      this.avatar.leftFoot.position.z += (targetFootZ - this.avatar.leftFoot.position.z) * idleBlend;
-      this.avatar.rightFoot.position.z += (targetFootZ - this.avatar.rightFoot.position.z) * idleBlend;
+      this.avatar.leftFoot.position.z +=
+        (targetFootZ - this.avatar.leftFoot.position.z) * idleBlend;
+      this.avatar.rightFoot.position.z +=
+        (targetFootZ - this.avatar.rightFoot.position.z) * idleBlend;
       this.avatar.leftArm.rotation.x += (targetArmX - this.avatar.leftArm.rotation.x) * idleBlend;
-      this.avatar.rightArm.rotation.x += (targetArmX - this.avatar.rightArm.rotation.x) * idleBlend;
+      this.avatar.rightArm.rotation.x +=
+        (targetArmX - this.avatar.rightArm.rotation.x) * idleBlend;
     }
     if (this.avatar.leaderCrown.visible) {
       this.avatar.leaderCrown.rotation.y = this.elapsed * 1.1;
     }
 
-    // استيفاء ناعم لحركة بقية التجار الأونلاين والتاجر التجريبي
     const remotePosBlend = 1 - Math.exp(-10 * frameDt);
     const remoteYawBlend = 1 - Math.exp(-12 * frameDt);
     const remoteIdleBlend = 1 - Math.exp(-10 * frameDt);
@@ -561,7 +644,10 @@ export class SouqEngine {
           rTargetYaw = spot.yaw;
         } else {
           const seatIdx = this.auctionSeatMap.get(sessionId) ?? 0;
-          const seat = this.animated.auctionSeatPositions[seatIdx % this.animated.auctionSeatPositions.length];
+          const seat =
+            this.animated.auctionSeatPositions[
+              seatIdx % this.animated.auctionSeatPositions.length
+            ];
           rTargetX = seat.x;
           rTargetY = seat.y + 0.08;
           rTargetZ = seat.z;
@@ -606,20 +692,27 @@ export class SouqEngine {
         const armBreath = Math.sin(this.elapsed * 2.5 + phaseSeed) * 0.035;
         const targetArmX = (rSeated ? -0.35 : inAuction ? -0.25 : 0) + armBreath;
         const targetFootZ = rSeated ? 0.22 : 0.05;
-        entry.avatar.body.position.y += (idleBreath + seatedDrop - entry.avatar.body.position.y) * remoteIdleBlend;
-        entry.avatar.body.rotation.z += (idleSwayZ - entry.avatar.body.rotation.z) * remoteIdleBlend;
-        entry.avatar.body.rotation.x += (idleSwayX - entry.avatar.body.rotation.x) * remoteIdleBlend;
-        entry.avatar.leftFoot.position.z += (targetFootZ - entry.avatar.leftFoot.position.z) * remoteIdleBlend;
-        entry.avatar.rightFoot.position.z += (targetFootZ - entry.avatar.rightFoot.position.z) * remoteIdleBlend;
-        entry.avatar.leftArm.rotation.x += (targetArmX - entry.avatar.leftArm.rotation.x) * remoteIdleBlend;
-        entry.avatar.rightArm.rotation.x += (targetArmX - entry.avatar.rightArm.rotation.x) * remoteIdleBlend;
+        entry.avatar.body.position.y +=
+          (idleBreath + seatedDrop - entry.avatar.body.position.y) * remoteIdleBlend;
+        entry.avatar.body.rotation.z +=
+          (idleSwayZ - entry.avatar.body.rotation.z) * remoteIdleBlend;
+        entry.avatar.body.rotation.x +=
+          (idleSwayX - entry.avatar.body.rotation.x) * remoteIdleBlend;
+        entry.avatar.leftFoot.position.z +=
+          (targetFootZ - entry.avatar.leftFoot.position.z) * remoteIdleBlend;
+        entry.avatar.rightFoot.position.z +=
+          (targetFootZ - entry.avatar.rightFoot.position.z) * remoteIdleBlend;
+        entry.avatar.leftArm.rotation.x +=
+          (targetArmX - entry.avatar.leftArm.rotation.x) * remoteIdleBlend;
+        entry.avatar.rightArm.rotation.x +=
+          (targetArmX - entry.avatar.rightArm.rotation.x) * remoteIdleBlend;
       }
       if (entry.avatar.leaderCrown.visible) {
         entry.avatar.leaderCrown.rotation.y = this.elapsed * 1.1;
       }
     });
 
-    // تحريك مجسم بضاعة المزاد وهالته + أنيميشن لحظة البيع بالعملات والشرارات المعاد استخدامها
+    // أنيميشن مجسم بضاعة المزاد وهالته ولحظة الاحتفال بالبيع
     let saleLift = 0;
     let saleSpinBoost = 0;
     if (this.saleAnimTimer > 0) {
@@ -669,31 +762,54 @@ export class SouqEngine {
 
     if (this.animated.auctionItemGroup.visible) {
       this.animated.auctionItemMesh.rotation.y = this.elapsed * 0.9 + saleSpinBoost;
-      this.animated.auctionItemMesh.position.y = 0.34 + Math.sin(this.elapsed * 2.6) * 0.048 + saleLift;
+      this.animated.auctionItemMesh.position.y =
+        0.38 + Math.sin(this.elapsed * 2.6) * 0.048 + saleLift;
       const haloPulse = 1.0 + Math.sin(this.elapsed * 3.0) * 0.08 + saleLift * 0.85;
       this.animated.auctionHaloRing.scale.set(haloPulse, haloPulse, 1);
-      this.animated.auctionHaloMat.opacity = Math.min(0.75, 0.36 + Math.sin(this.elapsed * 3.0) * 0.1 + saleLift);
+      this.animated.auctionHaloMat.opacity = Math.min(
+        0.78,
+        0.38 + Math.sin(this.elapsed * 3.0) * 0.1 + saleLift
+      );
     }
 
-    // حركة بيئية خفيفة (لا تُشغَّل على الستائر في وضع low لتخفيف المعالجة)
+    // حركة الميزان وتموّج نافورة الواحة والستائر وذرّات الغبار الذهبي
     this.animated.scaleBeam.rotation.z = Math.sin(this.elapsed * 0.9) * 0.045;
     const waterCycle = (this.elapsed * 0.55) % 1;
-    this.animated.waterRing.scale.setScalar(0.8 + waterCycle * 1.4);
+    this.animated.waterRing.scale.setScalar(0.8 + waterCycle * 1.45);
     const ringMat = this.animated.waterRing.material as THREE.MeshBasicMaterial;
     ringMat.opacity = 0.55 * (1 - waterCycle);
 
     if (this.quality !== "low") {
-      // وميض خفيف للفوانيس عبر مادة الهالة المشتركة (بدون أي إضاءة جديدة)
       this.animated.haloMaterial.opacity =
-        0.2 + Math.sin(this.elapsed * 2.3) * 0.035 + Math.sin(this.elapsed * 5.7) * 0.02;
+        0.21 + Math.sin(this.elapsed * 2.3) * 0.035 + Math.sin(this.elapsed * 5.7) * 0.02;
       for (let i = 0; i < this.animated.curtains.length; i++) {
         this.animated.curtains[i].rotation.z = Math.sin(this.elapsed * 1.3 + i * 0.9) * 0.04;
       }
+
+      // حركة هادئة لذرّات الغبار الذهبي حول إضاءة الوسط بدون أي تخصيص في الذاكرة
+      const dustAttr = this.animated.goldenDust.geometry.getAttribute(
+        "position"
+      ) as THREE.BufferAttribute;
+      const arr = dustAttr.array as Float32Array;
+      const base = this.animated.goldenDustBase;
+      const seeds = this.animated.goldenDustSeeds;
+      for (let i = 0; i < seeds.length; i++) {
+        const i3 = i * 3;
+        const s = seeds[i];
+        arr[i3] = base[i3] + Math.sin(this.elapsed * 0.52 + s) * 0.26;
+        arr[i3 + 1] = base[i3 + 1] + Math.sin(this.elapsed * 0.76 + s * 1.35) * 0.3;
+        arr[i3 + 2] = base[i3 + 2] + Math.cos(this.elapsed * 0.48 + s * 0.85) * 0.26;
+      }
+      dustAttr.needsUpdate = true;
     }
 
-    // متابعة ناعمة للكاميرا مع انتقال سلس إلى زاوية طاولة المزاد عند دخول المزاد
-    this.cameraDistance += (this.targetCameraDistance - this.cameraDistance) * (1 - Math.exp(-12 * frameDt));
-    const lookY = renderY + 1.25;
+    // حساب موقع الكاميرا المطلوب (المشي أو المزاد) ثم تقييده داخل حدود الأسوار الداخلية
+    this.targetCameraDistance = clamp(this.targetCameraDistance, WALK_DIST_MIN, WALK_DIST_MAX);
+    this.cameraPitch = clamp(this.cameraPitch, WALK_PITCH_MIN, WALK_PITCH_MAX);
+    this.cameraDistance +=
+      (this.targetCameraDistance - this.cameraDistance) * (1 - Math.exp(-12 * frameDt));
+
+    const lookY = renderY + 1.3;
     const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
     this.desiredCamPos.set(
       renderX + Math.sin(this.cameraYaw) * horizDist,
@@ -705,6 +821,12 @@ export class SouqEngine {
     const targetBlend = inAuction ? 1 : 0;
     this.auctionCamBlend += (targetBlend - this.auctionCamBlend) * (1 - Math.exp(-5.5 * frameDt));
     if (this.auctionCamBlend > 0.001) {
+      this.targetAuctionCamDistance = clamp(
+        this.targetAuctionCamDistance,
+        AUCTION_DIST_MIN,
+        AUCTION_DIST_MAX
+      );
+      this.auctionCamPitch = clamp(this.auctionCamPitch, AUCTION_PITCH_MIN, AUCTION_PITCH_MAX);
       this.auctionCamDistance +=
         (this.targetAuctionCamDistance - this.auctionCamDistance) * (1 - Math.exp(-12 * frameDt));
       const aHoriz = Math.cos(this.auctionCamPitch) * this.auctionCamDistance;
@@ -717,13 +839,21 @@ export class SouqEngine {
       this.lookTarget.lerp(this.auctionCamLook, this.auctionCamBlend);
     }
 
-    this.camera.position.copy(this.desiredCamPos);
-    this.currentCamLook.lerp(this.lookTarget, 1 - Math.exp(-12 * frameDt));
+    this.constrainCameraInsideWalls();
+
+    const camFollowBlend = 1 - Math.exp(-18 * frameDt);
+    this.camera.position.lerp(this.desiredCamPos, camFollowBlend);
+    const wallBound = SOUQ_LAYOUT.arenaHalfSize - CAM_WALL_MARGIN;
+    this.camera.position.x = clamp(this.camera.position.x, -wallBound, wallBound);
+    this.camera.position.z = clamp(this.camera.position.z, -wallBound, wallBound);
+    const minFinalY = getGroundHeightAt(this.camera.position.x, this.camera.position.z) + 0.85;
+    this.camera.position.y = clamp(this.camera.position.y, minFinalY, CAM_MAX_Y);
+
+    this.currentCamLook.lerp(this.lookTarget, 1 - Math.exp(-14 * frameDt));
     this.camera.lookAt(this.currentCamLook);
 
     this.renderer.render(this.scene, this.camera);
 
-    // تحديث عداد FPS والموقع كل نصف ثانية لتقليل الضغط على واجهة المتصفح
     this.fpsFrames++;
     this.fpsTimer += frameDt;
     if (this.fpsTimer >= 0.5) {
@@ -748,14 +878,46 @@ export class SouqEngine {
   }
 
   private onPointerDown(e: PointerEvent): void {
-    if (e.button !== 0 && e.button !== 2) return;
-    this.isDragging = true;
-    this.lastPointerX = e.clientX;
-    this.lastPointerY = e.clientY;
+    if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 2) return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.activePointers.size === 1) {
+      this.isDragging = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    } else if (this.activePointers.size === 2) {
+      const pts = Array.from(this.activePointers.values());
+      this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
   }
 
   private onPointerMove(e: PointerEvent): void {
-    if (!this.isDragging) return;
+    if (!this.activePointers.has(e.pointerId)) return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (this.activePointers.size === 2) {
+      const pts = Array.from(this.activePointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (this.lastPinchDist > 0) {
+        const delta = (this.lastPinchDist - dist) * 0.025;
+        if (this.auctionState?.active) {
+          this.targetAuctionCamDistance = clamp(
+            this.targetAuctionCamDistance + delta,
+            AUCTION_DIST_MIN,
+            AUCTION_DIST_MAX
+          );
+        } else {
+          this.targetCameraDistance = clamp(
+            this.targetCameraDistance + delta,
+            WALK_DIST_MIN,
+            WALK_DIST_MAX
+          );
+        }
+      }
+      this.lastPinchDist = dist;
+      return;
+    }
+
+    if (!this.isDragging || this.activePointers.size !== 1) return;
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
     this.lastPointerX = e.clientX;
@@ -763,19 +925,48 @@ export class SouqEngine {
 
     if (this.auctionState?.active) {
       this.auctionCamYaw -= dx * 0.0065;
-      this.auctionCamPitch = Math.max(0.26, Math.min(1.15, this.auctionCamPitch + dy * 0.0055));
+      this.auctionCamPitch = clamp(
+        this.auctionCamPitch + dy * 0.0055,
+        AUCTION_PITCH_MIN,
+        AUCTION_PITCH_MAX
+      );
     } else {
       this.cameraYaw -= dx * 0.0065;
-      this.cameraPitch = Math.max(0.28, Math.min(1.18, this.cameraPitch + dy * 0.0055));
+      this.cameraPitch = clamp(
+        this.cameraPitch + dy * 0.0055,
+        WALK_PITCH_MIN,
+        WALK_PITCH_MAX
+      );
+    }
+  }
+
+  private onPointerUp(e: PointerEvent): void {
+    this.activePointers.delete(e.pointerId);
+    this.lastPinchDist = 0;
+    if (this.activePointers.size === 1) {
+      const remaining = Array.from(this.activePointers.values())[0];
+      this.isDragging = true;
+      this.lastPointerX = remaining.x;
+      this.lastPointerY = remaining.y;
+    } else if (this.activePointers.size === 0) {
+      this.isDragging = false;
     }
   }
 
   private onWheel(e: WheelEvent): void {
     e.preventDefault();
     if (this.auctionState?.active) {
-      this.targetAuctionCamDistance = Math.max(5.5, Math.min(14.5, this.targetAuctionCamDistance + e.deltaY * 0.008));
+      this.targetAuctionCamDistance = clamp(
+        this.targetAuctionCamDistance + e.deltaY * 0.008,
+        AUCTION_DIST_MIN,
+        AUCTION_DIST_MAX
+      );
     } else {
-      this.targetCameraDistance = Math.max(5.5, Math.min(18.0, this.targetCameraDistance + e.deltaY * 0.008));
+      this.targetCameraDistance = clamp(
+        this.targetCameraDistance + e.deltaY * 0.008,
+        WALK_DIST_MIN,
+        WALK_DIST_MAX
+      );
     }
   }
 

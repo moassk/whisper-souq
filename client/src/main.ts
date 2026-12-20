@@ -53,6 +53,9 @@ class WhisperSouqApp {
   private quality: QualityMode;
   private lastStatsText = "";
   private phaseTickTimer: ReturnType<typeof setInterval> | null = null;
+  private phaseLocalDeadline = 0;
+  private lastPhaseDeadlineSeq = -1;
+  private settingsOpen = false;
 
   private draftOptions: DraftGood[] = [];
   private selectedDraftId = "";
@@ -115,6 +118,12 @@ class WhisperSouqApp {
       this.snapshot = snap;
       this.isConnecting = false;
       this.errorMessage = null;
+
+      if (snap.phaseDeadlineSeq !== this.lastPhaseDeadlineSeq) {
+        this.lastPhaseDeadlineSeq = snap.phaseDeadlineSeq;
+        this.phaseLocalDeadline =
+          snap.phaseRemainingMs > 0 ? performance.now() + snap.phaseRemainingMs : 0;
+      }
 
       if (snap.phase !== prevPhase) {
         if (snap.phase === "draft") {
@@ -301,15 +310,33 @@ class WhisperSouqApp {
       this.renderEventPanel();
     });
 
+    this.network.onPhaseTimerSync((remainingMs) => {
+      this.phaseLocalDeadline = remainingMs > 0 ? performance.now() + remainingMs : 0;
+      this.updatePhaseTimer();
+    });
+
     this.network.onServerError((msgAr, msgEn) => {
       this.errorMessage = this.lang === "ar" ? msgAr : msgEn;
       this.render();
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.showHelpModal) {
-        this.setHelpModalOpen(false);
+      if (e.key === "Escape") {
+        if (this.showHelpModal) {
+          this.setHelpModalOpen(false);
+        }
+        if (this.settingsOpen) {
+          this.setSettingsOpen(false);
+        }
       }
+    });
+
+    window.addEventListener("click", (e) => {
+      if (!this.settingsOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest("#hudSettingsPanel") || target.closest("#hudSettingsBtn")) return;
+      this.setSettingsOpen(false);
     });
 
     this.applyDocumentDirection();
@@ -462,6 +489,34 @@ class WhisperSouqApp {
     }
   }
 
+  private setSettingsOpen(open: boolean): void {
+    this.settingsOpen = open;
+    const panel = document.getElementById("hudSettingsPanel");
+    if (panel) panel.hidden = !open;
+    const btn = document.getElementById("hudSettingsBtn");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  private getTimingLabel(timing: string): string {
+    if (timing === "auction") return this.lang === "ar" ? "للمزاد" : "Auction";
+    if (timing === "market") return this.lang === "ar" ? "للسوق" : "Market";
+    return this.lang === "ar" ? "مرنة" : "Any";
+  }
+
+  private getGenColor(gen: string): string {
+    return GENERATION_META[gen as keyof typeof GENERATION_META]?.color || "#E9C46A";
+  }
+
+  private itemIcon(catalogId: string): string {
+    return GOODS_BY_ID[catalogId]?.icon || "📦";
+  }
+
+  private itemShortName(catalogId: string): string {
+    const item = GOODS_BY_ID[catalogId];
+    if (!item) return catalogId;
+    return this.lang === "ar" ? item.nameAr : item.nameEn;
+  }
+
   private itemName(catalogId: string): string {
     const item = GOODS_BY_ID[catalogId];
     if (!item) return catalogId;
@@ -490,12 +545,6 @@ class WhisperSouqApp {
     const d = TRAIT2_BY_ID[id as keyof typeof TRAIT2_BY_ID];
     if (!d) return id;
     return `${this.lang === "ar" ? d.nameAr : d.nameEn} (${this.lang === "ar" ? d.descAr : d.descEn})`;
-  }
-
-  private cardName(id: string): string {
-    const c = MARKET_CARDS_BY_ID[id as keyof typeof MARKET_CARDS_BY_ID];
-    if (!c) return id;
-    return `${c.icon} ${this.lang === "ar" ? c.nameAr : c.nameEn}`;
   }
 
   private applyDocumentDirection(): void {
@@ -575,6 +624,9 @@ class WhisperSouqApp {
       clearInterval(this.phaseTickTimer);
       this.phaseTickTimer = null;
     }
+    this.phaseLocalDeadline = 0;
+    this.lastPhaseDeadlineSeq = -1;
+    this.settingsOpen = false;
     this.lastLotResult = null;
     if (this.lotResultTimer !== null) {
       clearTimeout(this.lotResultTimer);
@@ -756,11 +808,13 @@ class WhisperSouqApp {
 
         <div class="merchant-list">${slotsHtml.join("")}</div>
 
-        <label class="lobby-toggle${isHost ? "" : " disabled"}">
+        <label class="lobby-toggle${isHost ? "" : " disabled"}${snap.enableInspectionAndFines ? " is-on" : " is-off"}">
           <span>⚖️ ${this.t.inspectionToggleLabel}</span>
-          <span>
+          <span class="toggle-status-wrap">
             <input id="inspectionToggleInput" type="checkbox" ${snap.enableInspectionAndFines ? "checked" : ""} ${isHost ? "" : "disabled"} />
-            ${snap.enableInspectionAndFines ? this.t.inspectionOn : this.t.inspectionOff}
+            <span class="toggle-state-pill ${snap.enableInspectionAndFines ? "on" : "off"}">
+              ${snap.enableInspectionAndFines ? this.t.inspectionOn : this.t.inspectionOff}
+            </span>
           </span>
         </label>
 
@@ -802,16 +856,57 @@ class WhisperSouqApp {
     const myColor = me?.color ?? GAME_CONFIG.merchantColors[0];
     const myName = this.formatMerchantName(me?.name ?? this.playerName, me?.isBot);
 
+    const settingsLabel = this.lang === "ar" ? "الإعدادات" : "Settings";
+    const infoTitle = this.lang === "ar" ? "معلومات المجلس" : "Room Info";
+
     this.root.innerHTML = `
       <div class="game-viewport">
         <div id="souqCanvasHost" class="souq-canvas-host"></div>
         <div class="hud-overlay">
-          <div id="phaseBar" class="phase-bar">
-            <span id="phaseRound" class="phase-round"></span>
-            <span id="phaseName" class="phase-name"></span>
-            <span id="phaseTimer" class="phase-timer">--</span>
-            <button id="hudSkipBtn" class="hud-btn phase-skip" type="button" hidden></button>
-          </div>
+          <header id="phaseBar" class="hud-topbar">
+            <div class="hud-topbar-start">
+              <span class="hud-top-item hud-identity">
+                <span class="hud-dot" style="background:${myColor}"></span>
+                <strong id="hudMyName">${this.escapeHtml(myName)}</strong>
+              </span>
+              <span id="hudCoins" class="hud-top-item hud-coins">🪙 ${me?.coins ?? GAME_CONFIG.startingCoins}</span>
+              <span class="hud-top-item hud-code">${snap.roomCode}</span>
+            </div>
+
+            <div class="hud-topbar-center">
+              <span id="phaseRound" class="phase-round"></span>
+              <span class="topbar-sep">•</span>
+              <span id="phaseName" class="phase-name"></span>
+              <span id="phaseTimer" class="phase-timer">--</span>
+              <button id="hudSkipBtn" class="hud-btn phase-skip" type="button" hidden></button>
+            </div>
+
+            <div class="hud-topbar-end">
+              <button id="hudSettingsBtn" class="hud-btn hud-settings-btn" type="button" aria-expanded="false" aria-controls="hudSettingsPanel">
+                ⚙️ <span class="settings-btn-text">${settingsLabel}</span>
+              </button>
+              <div id="hudSettingsPanel" class="hud-settings-panel" hidden>
+                <div class="settings-actions">
+                  <button id="hudSoundBtn" class="hud-btn settings-item" type="button">${this.getSoundButtonLabel()}</button>
+                  <button id="hudQualityBtn" class="hud-btn settings-item" type="button">⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}</button>
+                  <button id="hudLangBtn" class="hud-btn settings-item" type="button">${this.t.langToggle}</button>
+                  <button id="hudHelpBtn" class="hud-btn hud-help-btn settings-item" type="button" title="${this.t.howToPlayBtn}" aria-label="${this.t.howToPlayBtn}">❓ ${this.t.howToPlayBtn}</button>
+                  <button id="hudBotBtn" class="hud-btn settings-item" type="button" ${isHost ? "" : "hidden"}>${this.getBotButtonLabel(snap)}</button>
+                  <button id="hudBackToLobbyBtn" class="hud-btn settings-item" type="button" ${isHost ? "" : "hidden"}>↩️ ${this.t.backToLobbyBtn}</button>
+                  <button id="hudLeaveBtn" class="hud-btn danger settings-item" type="button">${this.t.leaveRoomBtn}</button>
+                </div>
+                <div class="settings-divider"></div>
+                <div class="settings-info-title">${infoTitle}</div>
+                <div class="settings-info-grid">
+                  <span id="hudStats" class="hud-pill hud-stats">60 FPS | 0.0, 0.0</span>
+                  <span id="hudZone" class="hud-pill zone-pill">📍 ${this.getZoneLabel("plaza")}</span>
+                  <span id="hudCount" class="hud-pill">${snap.players.length} ${this.t.merchantsOnline}</span>
+                  <span class="hud-pill">🏮 <span id="hudMilestone">${this.t.milestoneTag}</span></span>
+                </div>
+              </div>
+            </div>
+          </header>
+
           <div id="draftPanel" class="draft-panel" hidden></div>
           <div id="auctionDock" class="auction-dock" hidden></div>
           <div id="revealBanner" class="reveal-banner" hidden></div>
@@ -821,31 +916,6 @@ class WhisperSouqApp {
           <div id="eventPanel" class="event-panel" hidden></div>
           <div id="gameOverPanel" class="gameover-panel" hidden></div>
           <div id="inGameHelpHost"></div>
-
-          <div class="hud-top">
-            <div class="hud-cluster">
-              <span class="hud-pill">🏮 <span id="hudMilestone">${this.t.milestoneTag}</span></span>
-              <span class="hud-pill">
-                <span class="hud-dot" style="background:${myColor}"></span>
-                <strong id="hudMyName">${this.escapeHtml(myName)}</strong>
-                <span class="hud-code">${snap.roomCode}</span>
-              </span>
-              <span id="hudCoins" class="hud-pill">🪙 ${me?.coins ?? GAME_CONFIG.startingCoins}</span>
-              <span id="hudCount" class="hud-pill">${snap.players.length} ${this.t.merchantsOnline}</span>
-              <span id="hudZone" class="hud-pill zone-pill">📍 ${this.getZoneLabel("plaza")}</span>
-            </div>
-
-            <div class="hud-cluster">
-              <span id="hudStats" class="hud-pill hud-stats">60 FPS | 0.0, 0.0</span>
-              <button id="hudHelpBtn" class="hud-btn hud-help-btn" type="button" title="${this.t.howToPlayBtn}" aria-label="${this.t.howToPlayBtn}">?</button>
-              <button id="hudSoundBtn" class="hud-btn" type="button">${this.getSoundButtonLabel()}</button>
-              <button id="hudQualityBtn" class="hud-btn" type="button">⚙️ ${this.t.qualityLabel}: ${this.getQualityLabel(this.quality)}</button>
-              <button id="hudLangBtn" class="hud-btn" type="button">${this.t.langToggle}</button>
-              <button id="hudBotBtn" class="hud-btn" type="button" ${isHost ? "" : "hidden"}>${this.getBotButtonLabel(snap)}</button>
-              <button id="hudBackToLobbyBtn" class="hud-btn" type="button" ${isHost ? "" : "hidden"}>↩️ ${this.t.backToLobbyBtn}</button>
-              <button id="hudLeaveBtn" class="hud-btn danger" type="button">${this.t.leaveRoomBtn}</button>
-            </div>
-          </div>
 
           <div class="hud-bottom">
             <div id="hudControls" class="controls-bar">
@@ -860,8 +930,14 @@ class WhisperSouqApp {
       </div>
     `;
 
+    document.getElementById("hudSettingsBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.sound.playClick();
+      this.setSettingsOpen(!this.settingsOpen);
+    });
     document.getElementById("hudHelpBtn")?.addEventListener("click", () => {
       this.sound.playClick();
+      this.setSettingsOpen(false);
       this.setHelpModalOpen(!this.showHelpModal);
     });
     document.getElementById("hudSoundBtn")?.addEventListener("click", () => this.toggleSound());
@@ -1056,8 +1132,18 @@ class WhisperSouqApp {
 
     const helpBtn = document.getElementById("hudHelpBtn");
     if (helpBtn) {
+      helpBtn.textContent = `❓ ${this.t.howToPlayBtn}`;
       helpBtn.setAttribute("title", this.t.howToPlayBtn);
       helpBtn.setAttribute("aria-label", this.t.howToPlayBtn);
+    }
+
+    const settingsBtnText = document.querySelector("#hudSettingsBtn .settings-btn-text");
+    if (settingsBtnText) {
+      settingsBtnText.textContent = this.lang === "ar" ? "الإعدادات" : "Settings";
+    }
+    const infoTitleEl = document.querySelector(".settings-info-title");
+    if (infoTitleEl) {
+      infoTitleEl.textContent = this.lang === "ar" ? "معلومات المجلس" : "Room Info";
     }
 
     const controlsEl = document.getElementById("hudControls");
@@ -1139,11 +1225,12 @@ class WhisperSouqApp {
     const snap = this.snapshot;
     const el = document.getElementById("phaseTimer");
     if (!snap || !el) return;
-    if (!snap.phaseEndsAt) {
+    if (this.phaseLocalDeadline <= 0) {
       el.textContent = "--";
+      el.classList.remove("urgent");
       return;
     }
-    const sec = Math.max(0, Math.ceil((snap.phaseEndsAt - Date.now()) / 1000));
+    const sec = Math.max(0, Math.ceil((this.phaseLocalDeadline - performance.now()) / 1000));
     const text = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
     if (el.textContent !== text) el.textContent = text;
     el.classList.toggle("urgent", sec <= 5);
@@ -1166,20 +1253,29 @@ class WhisperSouqApp {
       .map((g) => {
         const isSel = g.id === this.selectedDraftId;
         const t2Group = TRAIT2_BY_ID[g.trait2]?.group ?? "neutral";
+        const genColor = this.getGenColor(g.generation);
         return `
-          <div class="draft-card cond-${g.condition}${isSel ? " selected" : ""}">
-            <div class="draft-card-head">
-              <strong>${this.itemName(g.catalogId)}</strong>
-              <span>${this.genLabel(g.generation)}</span>
+          <div class="draft-card cond-${g.condition}${isSel ? " selected" : ""}" style="--gen-color:${genColor}">
+            <div class="draft-stage">
+              <div class="draft-glow"></div>
+              <div class="draft-pedestal">
+                <span class="draft-hero-icon">${this.itemIcon(g.catalogId)}</span>
+              </div>
             </div>
-            <div class="draft-meta">
-              <span>${t.basePriceLabel}: <b>${g.basePrice}</b></span>
-              <span>${t.realPriceLabel}: <b>${g.realPrice}</b></span>
-              <span>${t.conditionLabel}: <b>${this.condLabel(g.condition)}</b></span>
+            <div class="draft-name">${this.escapeHtml(this.itemShortName(g.catalogId))}</div>
+            <div class="draft-tags">
+              <span class="draft-tag gen" style="--gen-color:${genColor}">${this.genLabel(g.generation)}</span>
+              <span class="draft-tag cond">${this.condLabel(g.condition)}</span>
             </div>
-            <div class="trait-pill">🔹 ${t.trait1Label}: ${this.trait1Text(g.trait1)}</div>
-            <div class="trait-pill ${t2Group}">🔒 ${t.trait2Label}: ${this.trait2Text(g.trait2)}</div>
-            <button type="button" class="btn btn-primary btn-small" data-pick-draft="${g.id}">
+            <div class="draft-real-price">
+              <span class="draft-price-label">${t.realPriceLabel}</span>
+              <span class="draft-price-value">🪙 ${g.realPrice}</span>
+            </div>
+            <div class="draft-traits-compact">
+              <div class="draft-trait-line">🔹 ${this.trait1Text(g.trait1)}</div>
+              <div class="draft-trait-line ${t2Group}">🔒 ${this.trait2Text(g.trait2)}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-small draft-pick-btn" data-pick-draft="${g.id}">
               ${isSel ? t.draftChosen : t.pickThisBtn}
             </button>
           </div>
@@ -1242,7 +1338,7 @@ class WhisperSouqApp {
         case "auction_discount":
           return !isSeller && this.discountArmedLotId !== lot.goodId;
         case "quick_gavel":
-          return snap.phaseEndsAt - Date.now() > 3000 && this.quickGavelUsedLotId !== lot.goodId;
+          return this.phaseLocalDeadline - performance.now() > 3000 && this.quickGavelUsedLotId !== lot.goodId;
         case "secret_revealer":
           return shownTrait2 === undefined;
         case "master_appraiser":
@@ -1251,43 +1347,87 @@ class WhisperSouqApp {
           return true;
       }
     };
+    const genColor = this.getGenColor(lot.generation);
     const cardBtns = auctionCards
-      .map(
-        (c) =>
-          `<button type="button" class="mini-card-btn" data-use-card="${c}" ${isCardAllowed(c) ? "" : "disabled"}>${this.cardName(c)}</button>`
-      )
+      .map((c) => {
+        const def = MARKET_CARDS_BY_ID[c];
+        const allowed = isCardAllowed(c);
+        const timingCls = def?.timing === "auction" ? "timing-auction" : "timing-market";
+        const name = this.lang === "ar" ? def?.nameAr ?? c : def?.nameEn ?? c;
+        const desc = this.lang === "ar" ? def?.descAr ?? "" : def?.descEn ?? "";
+        return `
+          <button type="button" class="playing-card mini-play-card ${timingCls}" data-use-card="${c}" ${allowed ? "" : "disabled"} title="${this.escapeHtml(desc)}">
+            <span class="pc-top">
+              <span class="pc-price">🪙 ${def?.price ?? 0}</span>
+            </span>
+            <span class="pc-icon-frame"><span class="pc-icon">${def?.icon ?? "🃏"}</span></span>
+            <span class="pc-name">${this.escapeHtml(name)}</span>
+            <span class="pc-desc">${this.escapeHtml(desc)}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    const secretBadgesHtml = [
+      shownRealPrice !== undefined
+        ? `<span class="auction-chip secret">${t.realPriceLabel}: <b>${shownRealPrice}</b></span>`
+        : "",
+      shownCond ? `<span class="auction-chip secret">${this.condLabel(shownCond)}</span>` : "",
+      shownTrait2
+        ? `<span class="auction-chip secret">🔒 ${this.trait2Text(shownTrait2)}</span>`
+        : `<span class="auction-chip muted">🔒 ${t.trait2Label}: ${t.hiddenLabel}</span>`,
+    ]
+      .filter(Boolean)
       .join("");
 
     panel.innerHTML = `
-      <div class="auction-dock-top">
-        <div>
-          <span class="auction-item-title">${this.itemName(lot.catalogId)}</span>
-          <span class="auction-chip">${this.genLabel(lot.generation)}</span>
-          <span class="auction-chip">${t.lotLabel} ${lot.index + 1}/${lot.count}</span>
-          <span class="auction-chip">${t.sellerLabel}: <b>${nameOf(lot.sellerId)}</b></span>
-        </div>
-        <div class="auction-chips">
-          <span class="auction-chip">${t.basePriceLabel}: <b>${lot.basePrice}</b></span>
-          <span class="auction-chip">🔹 ${this.trait1Text(lot.trait1)}</span>
-          <span class="auction-chip">${t.extLabel}: <b>${lot.extensionsUsed}/${GAME_CONFIG.phaseDurations.auctionMaxExtensions}</b></span>
-          ${shownRealPrice !== undefined ? `<span class="auction-chip secret">${t.realPriceLabel}: <b>${shownRealPrice}</b></span>` : ""}
-          ${shownCond ? `<span class="auction-chip secret">${this.condLabel(shownCond)}</span>` : ""}
-          ${shownTrait2 ? `<span class="auction-chip secret">🔒 ${this.trait2Text(shownTrait2)}</span>` : `<span class="auction-chip">🔒 ${t.trait2Label}: ${t.hiddenLabel}</span>`}
-        </div>
+      <div class="auction-toast-strip${this.auctionToast ? " active" : ""}">
+        ${this.auctionToast ? `✨ ${this.escapeHtml(this.auctionToast)}` : ""}
       </div>
-      <div class="auction-dock-controls">
-        <div class="auction-bid-group">
-          <span class="auction-chip highlight">
-            ${t.highBidLabel}: <b>${lot.highBid > 0 ? `${lot.highBid} ${t.coinsUnit} (${nameOf(lot.highBidderId)})` : t.noBidsYet}</b>
-          </span>
-          <button type="button" class="bid-step-btn" data-bid="${bidPrimary}" ${canBid && bidPrimary <= coins ? "" : "disabled"}>${bidPrimaryLabel}</button>
-          <button type="button" class="bid-step-btn" data-bid="${bidSecondary}" ${canBid && bidSecondary <= coins ? "" : "disabled"}>${bidSecondaryLabel}</button>
-          ${isSeller ? `<span class="auction-chip">${t.youAreSeller}</span>` : isLeading ? `<span class="auction-chip secret">✅ ${t.youLeading}</span>` : ""}
-        </div>
-        <div class="auction-cards-row">
-          ${cardBtns ? `<span>${t.yourCardsLabel}:</span> ${cardBtns}` : ""}
-          ${this.auctionToast ? `<span class="auction-chip highlight">${this.escapeHtml(this.auctionToast)}</span>` : ""}
-        </div>
+      <div class="auction-dock-grid">
+        <section class="auction-sec auction-item-sec" style="--gen-color:${genColor}">
+          <div class="auction-item-hero">
+            <div class="auction-icon-pedestal" style="--gen-color:${genColor}">
+              <span>${this.itemIcon(lot.catalogId)}</span>
+            </div>
+            <div class="auction-item-info">
+              <div class="auction-item-title">${this.escapeHtml(this.itemShortName(lot.catalogId))}</div>
+              <div class="auction-item-tags">
+                <span class="auction-chip">${this.genLabel(lot.generation)}</span>
+                <span class="auction-chip">${t.lotLabel} ${lot.index + 1}/${lot.count}</span>
+                <span class="auction-chip">${t.sellerLabel}: <b>${nameOf(lot.sellerId)}</b></span>
+              </div>
+              <div class="auction-price-row">
+                <span class="auction-base-badge">${t.basePriceLabel}: <b>🪙 ${lot.basePrice}</b></span>
+                ${secretBadgesHtml}
+              </div>
+            </div>
+          </div>
+          <div class="auction-trait-line">🔹 ${this.trait1Text(lot.trait1)}</div>
+        </section>
+
+        <section class="auction-sec auction-bid-sec">
+          <div class="bid-podium-top">
+            <div class="bid-high-box">
+              <span class="bid-high-label">${t.highBidLabel}</span>
+              <span class="bid-high-value">${lot.highBid > 0 ? `🪙 ${lot.highBid}` : "—"}</span>
+              <span class="bid-leader">${lot.highBid > 0 ? nameOf(lot.highBidderId) : t.noBidsYet}</span>
+            </div>
+            <span class="ext-pill">${t.extLabel}: <b>${lot.extensionsUsed}/${GAME_CONFIG.phaseDurations.auctionMaxExtensions}</b></span>
+          </div>
+          <div class="bid-buttons-row">
+            <button type="button" class="bid-step-btn brass-btn" data-bid="${bidPrimary}" ${canBid && bidPrimary <= coins ? "" : "disabled"}>${bidPrimaryLabel}</button>
+            <button type="button" class="bid-step-btn brass-btn secondary" data-bid="${bidSecondary}" ${canBid && bidSecondary <= coins ? "" : "disabled"}>${bidSecondaryLabel}</button>
+          </div>
+          ${isSeller ? `<div class="bid-status-note seller">${t.youAreSeller}</div>` : isLeading ? `<div class="bid-status-note leading">✅ ${t.youLeading}</div>` : ""}
+        </section>
+
+        <section class="auction-sec auction-hand-sec">
+          <div class="auction-hand-title">🃏 ${t.yourCardsLabel}</div>
+          <div class="auction-mini-cards">
+            ${cardBtns || `<span class="auction-no-cards">${this.lang === "ar" ? "لا بطايق مزاد بيدك" : "No auction cards"}</span>`}
+          </div>
+        </section>
       </div>
     `;
     panel.hidden = false;
@@ -1309,24 +1449,45 @@ class WhisperSouqApp {
     };
     const hasBuyer = Boolean(r.buyerId && r.price > 0);
     const isProfit = r.profitLoss >= 0;
+    const verdictCls = hasBuyer ? (isProfit ? "profit" : "loss") : "unsold";
+    const genColor = this.getGenColor(r.generation);
+    const t2Group = TRAIT2_BY_ID[r.trait2]?.group ?? "neutral";
 
-    el.className = `reveal-banner ${hasBuyer ? (isProfit ? "profit" : "loss") : ""}`;
+    el.className = `reveal-banner ${verdictCls}`;
     el.innerHTML = `
-      <div class="reveal-title">🔨 ${t.revealTitle}</div>
-      <div class="reveal-item">${this.itemName(r.catalogId)} — ${this.genLabel(r.generation)}</div>
-      <div class="reveal-stats">
-        <div class="reveal-stat">${t.lotSoldTo}: <b>${hasBuyer ? nameOf(r.buyerId) : t.lotUnsold}</b></div>
-        <div class="reveal-stat">${t.paidLabel}: <b>${hasBuyer ? `${r.paidPrice} ${t.coinsUnit}` : "0"}${r.discountUsed > 0 ? ` (${t.discountLabel} ${r.discountUsed})` : ""}</b></div>
-        <div class="reveal-stat">${t.realPriceLabel}: <b>${r.realPrice} ${t.coinsUnit}</b></div>
-        <div class="reveal-stat">${t.conditionLabel}: <b>${this.condLabel(r.condition)}</b></div>
+      <div class="reveal-verdict-bar">
+        <span>🔨 ${t.revealTitle}</span>
       </div>
-      <div class="trait-pill" style="margin-bottom:4px">🔹 ${t.trait1Label}: ${this.trait1Text(r.trait1)}</div>
-      <div class="trait-pill ${TRAIT2_BY_ID[r.trait2]?.group ?? "neutral"}">🔓 ${t.trait2Label}: ${this.trait2Text(r.trait2)}</div>
-      ${
-        hasBuyer
-          ? `<div class="reveal-profit ${isProfit ? "pos" : "neg"}">${t.profitLabel}: ${r.profitLoss > 0 ? "+" : ""}${r.profitLoss} ${t.coinsUnit}</div>`
-          : ""
-      }
+      <div class="reveal-body">
+        <div class="reveal-hero" style="--gen-color:${genColor}">
+          <div class="reveal-icon-pedestal">
+            <span>${this.itemIcon(r.catalogId)}</span>
+          </div>
+          <div class="reveal-item">${this.escapeHtml(this.itemShortName(r.catalogId))}</div>
+          <span class="draft-tag gen" style="--gen-color:${genColor}">${this.genLabel(r.generation)}</span>
+        </div>
+        <div class="reveal-stats">
+          <div class="reveal-stat-col">
+            <div class="reveal-stat"><span>${t.lotSoldTo}</span><b>${hasBuyer ? nameOf(r.buyerId) : t.lotUnsold}</b></div>
+            <div class="reveal-stat"><span>${t.paidLabel}</span><b>${hasBuyer ? `🪙 ${r.paidPrice}` : "—"}${r.discountUsed > 0 ? ` <small>(-${r.discountUsed})</small>` : ""}</b></div>
+          </div>
+          <div class="reveal-stat-col">
+            <div class="reveal-stat"><span>${t.realPriceLabel}</span><b>🪙 ${r.realPrice}</b></div>
+            <div class="reveal-stat"><span>${t.conditionLabel}</span><b>${this.condLabel(r.condition)}</b></div>
+          </div>
+        </div>
+        <div class="reveal-traits">
+          <div class="draft-trait-line">🔹 ${this.trait1Text(r.trait1)}</div>
+          <div class="draft-trait-line revealed ${t2Group}">🔓 ${this.trait2Text(r.trait2)}</div>
+        </div>
+        <div class="reveal-stamp ${hasBuyer ? (isProfit ? "pos" : "neg") : "neutral"}">
+          ${
+            hasBuyer
+              ? `${t.profitLabel}: ${r.profitLoss > 0 ? "+" : ""}${r.profitLoss} ${t.coinsUnit}`
+              : t.lotUnsold
+          }
+        </div>
+      </div>
     `;
     el.hidden = false;
   }
@@ -1336,6 +1497,7 @@ class WhisperSouqApp {
     if (!panel) return;
     const snap = this.snapshot;
     if (!snap || snap.phase !== "inspection" || !snap.enableInspectionAndFines) {
+      panel.innerHTML = "";
       panel.hidden = true;
       return;
     }
@@ -1449,15 +1611,18 @@ class WhisperSouqApp {
 
     const shopHtml = MARKET_CARDS.map((card) => {
       const canBuy = canBuyMore && coins >= card.price;
+      const timingCls = card.timing === "auction" ? "timing-auction" : "timing-market";
       return `
-        <div class="card-shop-item">
-          <div class="inv-row-top">
-            <b>${card.icon} ${this.lang === "ar" ? card.nameAr : card.nameEn}</b>
-            <span><b>${card.price}</b></span>
+        <div class="playing-card shop-play-card ${timingCls}">
+          <div class="pc-top">
+            <span class="pc-price">🪙 ${card.price}</span>
+            <span class="pc-timing">${this.getTimingLabel(card.timing)}</span>
           </div>
-          <span style="opacity:.85">${this.lang === "ar" ? card.descAr : card.descEn}</span>
-          <button type="button" class="mini-card-btn" data-buy-card="${card.id}" ${canBuy ? "" : "disabled"}>
-            ${t.buyBtn} (${card.price})
+          <div class="pc-icon-frame"><span class="pc-icon">${card.icon}</span></div>
+          <div class="pc-name">${this.lang === "ar" ? card.nameAr : card.nameEn}</div>
+          <div class="pc-desc">${this.lang === "ar" ? card.descAr : card.descEn}</div>
+          <button type="button" class="pc-action-btn" data-buy-card="${card.id}" ${canBuy ? "" : "disabled"}>
+            ${t.buyBtn}
           </button>
         </div>
       `;
@@ -1470,13 +1635,40 @@ class WhisperSouqApp {
     }
     const spySelectHtml =
       hasSpy && rivals.length > 1
-        ? `<select id="spyTargetSelect" class="mini-card-btn" style="padding:4px 6px">${rivals
+        ? `<select id="spyTargetSelect" class="pc-select">${rivals
             .map(
               (r) =>
                 `<option value="${r.sessionId}"${r.sessionId === this.selectedSpyTargetId ? " selected" : ""}>${this.escapeHtml(this.formatMerchantName(r.name, r.isBot))}</option>`
             )
             .join("")}</select>`
         : "";
+
+    const handCardsHtml = ms.cards
+      .map((cid) => {
+        const card = MARKET_CARDS_BY_ID[cid];
+        if (!card) return "";
+        const timingCls = card.timing === "auction" ? "timing-auction" : "timing-market";
+        const isSpy = cid === "warehouse_spy";
+        const isMarketUse = cid === "warehouse_spy";
+        return `
+          <div class="playing-card hand-play-card ${timingCls}">
+            <div class="pc-top">
+              <span class="pc-price">🪙 ${card.price}</span>
+              <span class="pc-timing">${this.getTimingLabel(card.timing)}</span>
+            </div>
+            <div class="pc-icon-frame"><span class="pc-icon">${card.icon}</span></div>
+            <div class="pc-name">${this.lang === "ar" ? card.nameAr : card.nameEn}</div>
+            <div class="pc-desc">${this.lang === "ar" ? card.descAr : card.descEn}</div>
+            ${isSpy ? spySelectHtml : ""}
+            ${
+              isMarketUse
+                ? `<button type="button" class="pc-action-btn use" data-market-use-card="warehouse_spy" ${rivals.length > 0 ? "" : "disabled"}>${this.lang === "ar" ? "تفعيل" : "Activate"}</button>`
+                : `<span class="pc-hint-chip">${this.getTimingLabel(card.timing)}</span>`
+            }
+          </div>
+        `;
+      })
+      .join("");
 
     panel.innerHTML = `
       <div class="market-header">
@@ -1497,10 +1689,10 @@ class WhisperSouqApp {
           ${invHtml}
         </div>
         <div class="market-box">
-          <div class="market-box-title">🃏 ${t.cardsShopTitle} (${ms.cards.length}/${GAME_CONFIG.caps.maxCardsInHand})</div>
+          <div class="market-box-title">🃏 ${t.cardsShopTitle} (${ms.cards.length}/${GAME_CONFIG.caps.maxCardsInHand}) • ${ms.boughtThisRound}/${GAME_CONFIG.caps.maxCardPurchasesPerRound}</div>
           <p class="cargo-hint">${t.cardsLimitHint}</p>
-          ${ms.cards.length > 0 ? `<div class="auction-cards-row" style="margin-bottom:8px">${ms.cards.map((c) => `<span class="auction-chip secret">${this.cardName(c)}</span>`).join("")}${spySelectHtml}${hasSpy ? `<button type="button" class="mini-card-btn" data-market-use-card="warehouse_spy" ${rivals.length > 0 ? "" : "disabled"}>🕵️ ${t.useCardBtn}</button>` : ""}</div>` : ""}
-          <div class="cards-grid">${shopHtml}</div>
+          ${ms.cards.length > 0 ? `<div class="market-hand-label">${t.yourCardsLabel}</div><div class="playing-cards-hand">${handCardsHtml}</div>` : ""}
+          <div class="cards-grid playing-cards-shop">${shopHtml}</div>
         </div>
       </div>
     `;
@@ -1850,7 +2042,10 @@ class WhisperSouqApp {
     document.getElementById("copyCodeBtn")?.addEventListener("click", () => void this.copyToClipboard(roomCode, "code"));
     document.getElementById("copyLinkBtn")?.addEventListener("click", () => void this.copyToClipboard(inviteUrl, "link"));
     document.getElementById("toggleReadyBtn")?.addEventListener("click", () => this.network.toggleReady());
-    document.getElementById("inspectionToggleInput")?.addEventListener("change", () => this.network.toggleInspection());
+    document.getElementById("inspectionToggleInput")?.addEventListener("change", (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.network.toggleInspection(checked);
+    });
     document.getElementById("startGameBtn")?.addEventListener("click", () => this.network.startGame(false));
     document.getElementById("devStartBtn")?.addEventListener("click", () => this.network.startGame(true));
     document.getElementById("leaveRoomBtn")?.addEventListener("click", () => void this.handleLeaveRoom());

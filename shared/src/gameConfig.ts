@@ -356,7 +356,7 @@ export const GAME_CONFIG = {
     discountMaxAmount: 450,
     goldenSealBonus: 450,
     maxCardsInHand: 2,
-    maxCardPurchasesPerRound: 1,
+    maxCardPurchasesPerRound: 2,
   },
 
   // المحتسب والتبليغ (تعمل فقط عند تفعيل زر enableInspectionAndFines)

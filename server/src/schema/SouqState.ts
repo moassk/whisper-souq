@@ -26,6 +26,8 @@ export class SouqState extends Schema {
   @type("string") phase: GamePhase = "lobby";
   @type("number") round: number = 0;
   @type("number") phaseEndsAt: number = 0;
+  @type("number") phaseRemainingMs: number = 0;
+  @type("number") phaseDeadlineSeq: number = 0;
   @type("boolean") enableInspectionAndFines: boolean = GAME_CONFIG.enableInspectionAndFinesDefault;
   // المزاد العلني: معلومات البضاعة الظاهرة للجميع فقط (الأسرار لا تُزامَن هنا)
   @type("number") auctionLotIndex: number = 0;

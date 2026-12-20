@@ -99,6 +99,10 @@ export class SouqEngine {
   private localVisualZ = 0;
   private localVisualYaw = 0;
   private localVisualInited = false;
+  private auctionCamYaw = 0;
+  private auctionCamPitch = 0.61;
+  private auctionCamDistance = 9.8;
+  private targetAuctionCamDistance = 9.8;
   private readonly auctionCamPos = new THREE.Vector3(0, 5.8, 8.8);
   private readonly auctionCamLook = new THREE.Vector3(0, 0.18, 0.72);
 
@@ -701,6 +705,14 @@ export class SouqEngine {
     const targetBlend = inAuction ? 1 : 0;
     this.auctionCamBlend += (targetBlend - this.auctionCamBlend) * (1 - Math.exp(-5.5 * frameDt));
     if (this.auctionCamBlend > 0.001) {
+      this.auctionCamDistance +=
+        (this.targetAuctionCamDistance - this.auctionCamDistance) * (1 - Math.exp(-12 * frameDt));
+      const aHoriz = Math.cos(this.auctionCamPitch) * this.auctionCamDistance;
+      this.auctionCamPos.set(
+        this.auctionCamLook.x + Math.sin(this.auctionCamYaw) * aHoriz,
+        this.auctionCamLook.y + Math.sin(this.auctionCamPitch) * this.auctionCamDistance,
+        this.auctionCamLook.z + Math.cos(this.auctionCamYaw) * aHoriz
+      );
       this.desiredCamPos.lerp(this.auctionCamPos, this.auctionCamBlend);
       this.lookTarget.lerp(this.auctionCamLook, this.auctionCamBlend);
     }
@@ -749,13 +761,22 @@ export class SouqEngine {
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
 
-    this.cameraYaw -= dx * 0.0065;
-    this.cameraPitch = Math.max(0.28, Math.min(1.18, this.cameraPitch + dy * 0.0055));
+    if (this.auctionState?.active) {
+      this.auctionCamYaw -= dx * 0.0065;
+      this.auctionCamPitch = Math.max(0.26, Math.min(1.15, this.auctionCamPitch + dy * 0.0055));
+    } else {
+      this.cameraYaw -= dx * 0.0065;
+      this.cameraPitch = Math.max(0.28, Math.min(1.18, this.cameraPitch + dy * 0.0055));
+    }
   }
 
   private onWheel(e: WheelEvent): void {
     e.preventDefault();
-    this.targetCameraDistance = Math.max(5.5, Math.min(18.0, this.targetCameraDistance + e.deltaY * 0.008));
+    if (this.auctionState?.active) {
+      this.targetAuctionCamDistance = Math.max(5.5, Math.min(14.5, this.targetAuctionCamDistance + e.deltaY * 0.008));
+    } else {
+      this.targetCameraDistance = Math.max(5.5, Math.min(18.0, this.targetCameraDistance + e.deltaY * 0.008));
+    }
   }
 
   public dispose(): void {

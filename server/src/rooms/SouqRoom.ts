@@ -359,10 +359,14 @@ export class SouqRoom extends Room<SouqState> {
       player.isReady = !player.isReady;
     });
 
-    this.onMessage("toggle_inspection", (client) => {
+    this.onMessage("toggle_inspection", (client, payload?: { enabled?: boolean }) => {
       const player = this.state.players.get(client.sessionId);
       if (!player || !player.isHost || this.state.phase !== "lobby") return;
-      this.state.enableInspectionAndFines = !this.state.enableInspectionAndFines;
+      if (typeof payload?.enabled === "boolean") {
+        this.state.enableInspectionAndFines = payload.enabled;
+      } else {
+        this.state.enableInspectionAndFines = !this.state.enableInspectionAndFines;
+      }
     });
 
     this.onMessage("update_name", (client, payload: { name?: string }) => {
@@ -690,7 +694,7 @@ export class SouqRoom extends Room<SouqState> {
       this.broadcast("event_state", { active: false });
       this.state.phase = "lobby";
       this.state.round = 0;
-      this.state.phaseEndsAt = 0;
+      this.clearPhaseDeadline();
       this.state.marketReadyCount = 0;
       this.state.marketTotalHumans = 0;
       void this.unlock();
@@ -757,6 +761,9 @@ export class SouqRoom extends Room<SouqState> {
       if (this.state.phase === "event") {
         this.sendEventStateToClient(client);
       }
+      client.send("phase_timer_sync", {
+        remainingMs: Math.max(0, this.state.phaseEndsAt - Date.now()),
+      });
     } catch {
       const wasHost = player.isHost;
       this.state.players.delete(client.sessionId);
@@ -892,6 +899,21 @@ export class SouqRoom extends Room<SouqState> {
     }
   }
 
+  private setPhaseDeadline(ms: number): number {
+    const cleanMs = Math.max(0, Math.round(ms));
+    const now = Date.now();
+    this.state.phaseEndsAt = now + cleanMs;
+    this.state.phaseRemainingMs = cleanMs;
+    this.state.phaseDeadlineSeq += 1;
+    return this.state.phaseEndsAt;
+  }
+
+  private clearPhaseDeadline(): void {
+    this.state.phaseEndsAt = 0;
+    this.state.phaseRemainingMs = 0;
+    this.state.phaseDeadlineSeq += 1;
+  }
+
   private resetGameData(): void {
     this.draftOptions.clear();
     this.draftSelected.clear();
@@ -969,18 +991,18 @@ export class SouqRoom extends Room<SouqState> {
     }
 
     if (phase === "game_over") {
-      this.state.phaseEndsAt = 0;
+      this.clearPhaseDeadline();
       this.broadcast("game_over_summary", { standings: this.computeStandings() });
       return;
     }
 
     if (phase === "lobby") {
-      this.state.phaseEndsAt = 0;
+      this.clearPhaseDeadline();
       return;
     }
 
     const durationSec = getPhaseDurationSec(phase);
-    this.state.phaseEndsAt = Date.now() + durationSec * 1000;
+    this.setPhaseDeadline(durationSec * 1000);
     this.phaseTimer = setTimeout(() => {
       this.advancePhase();
     }, durationSec * 1000);
@@ -1068,8 +1090,7 @@ export class SouqRoom extends Room<SouqState> {
     const tier5Pool = GOODS_CATALOG.filter((g) => g.tier === 5);
     const reverseCat = tier5Pool[Math.floor(Math.random() * tier5Pool.length)] ?? GOODS_CATALOG[0];
 
-    const endsAt = Date.now() + GAME_CONFIG.events.bettingDurationSec * 1000;
-    this.state.phaseEndsAt = endsAt;
+    const endsAt = this.setPhaseDeadline(GAME_CONFIG.events.bettingDurationSec * 1000);
 
     this.activeEvent = {
       eventId,
@@ -1173,8 +1194,7 @@ export class SouqRoom extends Room<SouqState> {
       ev.scaleStartedAt = Date.now();
       ev.scaleDurationMs = GAME_CONFIG.events.sensitiveScaleClimbMs;
       const totalMs = ev.scaleDurationMs + GAME_CONFIG.events.sensitiveScaleGraceMs;
-      ev.endsAt = ev.scaleStartedAt + totalMs;
-      this.state.phaseEndsAt = ev.endsAt;
+      ev.endsAt = this.setPhaseDeadline(totalMs);
       this.broadcastEventState();
 
       if (ev.contestants.includes(DUMMY_BOT_ID)) {
@@ -1198,8 +1218,7 @@ export class SouqRoom extends Room<SouqState> {
 
     // reverse_auction
     const durMs = GAME_CONFIG.events.reverseAuctionDurationSec * 1000;
-    ev.endsAt = Date.now() + durMs;
-    this.state.phaseEndsAt = ev.endsAt;
+    ev.endsAt = this.setPhaseDeadline(durMs);
     this.broadcastEventState();
 
     this.eventInterval = setInterval(() => {
@@ -1234,8 +1253,7 @@ export class SouqRoom extends Room<SouqState> {
     ev.vaultHiderId = ev.contestants[(ev.vaultRound - 1) % 2];
     ev.vaultGuesserId = ev.contestants[ev.vaultRound % 2];
     const stepMs = GAME_CONFIG.events.liarsVaultStepSec * 1000;
-    ev.endsAt = Date.now() + stepMs;
-    this.state.phaseEndsAt = ev.endsAt;
+    ev.endsAt = this.setPhaseDeadline(stepMs);
     this.broadcastEventState();
 
     if (ev.vaultHiderId === DUMMY_BOT_ID) {
@@ -1274,8 +1292,7 @@ export class SouqRoom extends Room<SouqState> {
         ev.vaultHiddenBox = cleanBox;
         ev.vaultPhase = "guess";
         const stepMs = GAME_CONFIG.events.liarsVaultStepSec * 1000;
-        ev.endsAt = Date.now() + stepMs;
-        this.state.phaseEndsAt = ev.endsAt;
+        ev.endsAt = this.setPhaseDeadline(stepMs);
         this.broadcastEventState();
 
         if (ev.vaultGuesserId === DUMMY_BOT_ID) {
@@ -1299,8 +1316,7 @@ export class SouqRoom extends Room<SouqState> {
         ev.vaultPhase = "reveal";
         const scorer = hit ? ev.vaultGuesserId : ev.vaultHiderId;
         ev.vaultScores.set(scorer, (ev.vaultScores.get(scorer) ?? 0) + 1);
-        ev.endsAt = Date.now() + GAME_CONFIG.events.liarsVaultRevealMs;
-        this.state.phaseEndsAt = ev.endsAt;
+        ev.endsAt = this.setPhaseDeadline(GAME_CONFIG.events.liarsVaultRevealMs);
         this.broadcastEventState();
 
         this.eventTimer = setTimeout(() => {
@@ -1427,8 +1443,7 @@ export class SouqRoom extends Room<SouqState> {
       });
     }
 
-    ev.endsAt = Date.now() + GAME_CONFIG.events.resultDurationMs;
-    this.state.phaseEndsAt = ev.endsAt;
+    ev.endsAt = this.setPhaseDeadline(GAME_CONFIG.events.resultDurationMs);
     this.broadcastEventState();
 
     this.eventTimer = setTimeout(() => {
@@ -1670,7 +1685,7 @@ export class SouqRoom extends Room<SouqState> {
 
   private scheduleLotEnd(ms: number): void {
     this.clearPhaseTimer();
-    this.state.phaseEndsAt = Date.now() + ms;
+    this.setPhaseDeadline(ms);
     this.phaseTimer = setTimeout(() => this.endLot(), ms);
   }
 
@@ -1749,7 +1764,7 @@ export class SouqRoom extends Room<SouqState> {
     }
 
     // مهلة كشف سريعة في وجه جميع اللاعبين قبل القطعة التالية
-    this.state.phaseEndsAt = 0;
+    this.clearPhaseDeadline();
     this.lotTransitionTimer = setTimeout(() => {
       this.lotTransitionTimer = null;
       if (this.state.phase === "auction") {

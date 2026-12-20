@@ -143,6 +143,8 @@ export interface SyncedRoomSnapshot {
   phase: GamePhase;
   round: number;
   phaseEndsAt: number;
+  phaseRemainingMs: number;
+  phaseDeadlineSeq: number;
   enableInspectionAndFines: boolean;
   marketReadyCount: number;
   marketTotalHumans: number;
@@ -192,6 +194,7 @@ export interface EventStateInfo {
 }
 
 export type EventStateListener = (state: EventStateInfo) => void;
+export type PhaseTimerSyncListener = (remainingMs: number) => void;
 export type DraftListener = (goods: DraftGood[]) => void;
 export type MarketListener = (state: MyMarketState) => void;
 export type LotResultListener = (r: LotResult) => void;
@@ -222,6 +225,7 @@ export class NetworkClient {
   private inspectionListener: InspectionListener | null = null;
   private gameOverListener: GameOverListener | null = null;
   private eventStateListener: EventStateListener | null = null;
+  private phaseTimerSyncListener: PhaseTimerSyncListener | null = null;
 
   private lastDraft: DraftGood[] = [];
   private lastMarket: MyMarketState = {
@@ -288,11 +292,12 @@ export class NetworkClient {
   onInspection(listener: InspectionListener): void { this.inspectionListener = listener; }
   onGameOver(listener: GameOverListener): void { this.gameOverListener = listener; }
   onEventState(listener: EventStateListener): void { this.eventStateListener = listener; }
+  onPhaseTimerSync(listener: PhaseTimerSyncListener): void { this.phaseTimerSyncListener = listener; }
 
   getDraftOptions(): DraftGood[] { return this.lastDraft; }
   getMarketState(): MyMarketState { return this.lastMarket; }
 
-  toggleInspection(): void { this.room?.send("toggle_inspection"); }
+  toggleInspection(enabled: boolean): void { this.room?.send("toggle_inspection", { enabled }); }
   selectDraft(goodId: string): void { this.room?.send("select_draft", { goodId }); }
   placeBid(amount: number): void { this.room?.send("place_bid", { amount }); }
   sellItem(goodId: string): void { this.room?.send("sell_item", { goodId }); }
@@ -393,6 +398,8 @@ export class NetworkClient {
         phase?: GamePhase;
         round?: number;
         phaseEndsAt?: number;
+        phaseRemainingMs?: number;
+        phaseDeadlineSeq?: number;
         enableInspectionAndFines?: boolean;
         marketReadyCount?: number;
         marketTotalHumans?: number;
@@ -445,6 +452,8 @@ export class NetworkClient {
       const phase = rawState.phase || "lobby";
       const round = rawState.round || 0;
       const phaseEndsAt = rawState.phaseEndsAt || 0;
+      const phaseRemainingMs = Math.max(0, rawState.phaseRemainingMs || 0);
+      const phaseDeadlineSeq = rawState.phaseDeadlineSeq || 0;
       const enableInspectionAndFines = Boolean(rawState.enableInspectionAndFines);
       const marketReadyCount = rawState.marketReadyCount ?? 0;
       const marketTotalHumans = rawState.marketTotalHumans ?? 0;
@@ -467,7 +476,7 @@ export class NetworkClient {
           : null;
 
       const structuralKey =
-        `${roomCode}|${phase}|${round}|${phaseEndsAt}|${enableInspectionAndFines ? 1 : 0}|${marketReadyCount}/${marketTotalHumans}|` +
+        `${roomCode}|${phase}|${round}|${phaseEndsAt}|${phaseRemainingMs}|${phaseDeadlineSeq}|${enableInspectionAndFines ? 1 : 0}|${marketReadyCount}/${marketTotalHumans}|` +
         (lot ? `${lot.goodId}:${lot.highBid}:${lot.highBidderId}:${lot.extensionsUsed}|` : "") +
         players
           .map(
@@ -483,6 +492,8 @@ export class NetworkClient {
           phase,
           round,
           phaseEndsAt,
+          phaseRemainingMs,
+          phaseDeadlineSeq,
           enableInspectionAndFines,
           marketReadyCount,
           marketTotalHumans,
@@ -516,6 +527,10 @@ export class NetworkClient {
     });
     room.onMessage("event_state", (d: EventStateInfo) => {
       if (d) this.eventStateListener?.(d);
+    });
+    room.onMessage("phase_timer_sync", (d: { remainingMs?: number }) => {
+      const rem = typeof d?.remainingMs === "number" && Number.isFinite(d.remainingMs) ? Math.max(0, d.remainingMs) : 0;
+      this.phaseTimerSyncListener?.(rem);
     });
     room.onMessage("server_error", (data: { messageAr?: string; messageEn?: string }) => {
       if (this.errorListener) {
